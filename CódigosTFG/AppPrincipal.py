@@ -53,7 +53,7 @@ FONT_PREFERENCES = [
 # Configuración de datos de la app (listas de opciones)
 # ---------------------------------------------------------------------------
 
-ARTICULACIONES = ["Rodilla","Tobillo"]
+ARTICULACIONES = ["Rodilla", "Tobillo"]
 MODOS_RESISTENCIA = ["Cero", "Bajo", "Medio", "Alto"]
 
 
@@ -342,7 +342,7 @@ class RehabConfigScreen(ttk.Frame):
             state="readonly", width=33, style="App.TCombobox", font=controller.font(13)
         ).pack(pady=(4, 18), ipady=4)
 
-        ttk.Label(card, text="Cantidad de repeticiones", style="Card.TLabel").pack(anchor="w")
+        ttk.Label(card, text="Cantidad de repeticiones (extensiones y flexiones)", style="Card.TLabel").pack(anchor="w")
         self.repeticiones_var = tk.StringVar(value="10")
         ttk.Spinbox(
             card, from_=1, to=100, textvariable=self.repeticiones_var,
@@ -351,35 +351,44 @@ class RehabConfigScreen(ttk.Frame):
 
         ttk.Button(
             card, text="Iniciar sesión de rehabilitación",
-            style="Accent.TButton", command=self._guardar_sesion
+            style="Accent.TButton", command=self._iniciar_sesion
         ).pack(fill="x")
 
         ttk.Button(
             card, text="Cerrar sesión", style="Secondary.TButton", command=controller.logout
         ).pack(pady=(16, 0))
 
-    def _guardar_sesion(self):
+    def _iniciar_sesion(self):
         articulacion = self.articulacion_var.get()
         modo_resistencia = self.modo_resistencia_var.get()
 
         try:
-            repeticiones = int(self.repeticiones_var.get())
-            if repeticiones <= 0:
+            repeticiones_objetivo = int(self.repeticiones_var.get())
+            if repeticiones_objetivo <= 0:
                 raise ValueError
         except ValueError:
             messagebox.showwarning("Dato inválido", "La cantidad de repeticiones debe ser un número positivo.")
             return
 
         user_id = self.controller.current_user["id"]
-        db.save_session(user_id, articulacion, modo_resistencia, repeticiones)
 
-        # Aquí, más adelante, se enviarán estos datos al microcontrolador.
+        # Se crea la sesión (estado "en_progreso") ANTES de lanzar el juego.
+        # El sesion_id resultante es lo que se le pasará al juego para que
+        # registre ahí cada repetición (db.save_repetition) y, al terminar,
+        # el resumen final (db.finalize_session).
+        sesion_id = db.create_session(user_id, articulacion, modo_resistencia, repeticiones_objetivo)
+
+        # TODO: lanzar aquí el juego como proceso aparte, pasándole sesion_id,
+        # articulacion, modo_resistencia y repeticiones_objetivo.
+        # Ejemplo futuro: subprocess.Popen(["python", "juego.py", "--sesion-id", str(sesion_id)])
+
         messagebox.showinfo(
-            "Sesión guardada",
+            "Sesión creada",
             f"Articulación: {articulacion}\n"
             f"Modo de resistencia: {modo_resistencia}\n"
-            f"Repeticiones: {repeticiones}\n\n"
-            "(Todavía no se envía al microcontrolador)"
+            f"Repeticiones objetivo: {repeticiones_objetivo}\n\n"
+            f"ID de sesión: {sesion_id}\n"
+            "(El juego todavía no está conectado a esta pantalla)"
         )
 
 
