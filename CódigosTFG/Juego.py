@@ -25,10 +25,22 @@ cada burbuja en el momento en que esta pasa por la posición del pez), no una
 asignación automática. La puntuación final es el % de burbujas recolectadas,
 calculado por separado para flexión y para extensión.
 
+Comunicación con el microcontrolador:
+Este archivo es quien se comunica con el microcontrolador. Al ejecutarse abre
+la conexión y envía la señal de INICIO junto con el nivel de resistencia
+seleccionado (0 = sin resistencia ... 3 = alto); a partir de ahí el
+microcontrolador mide el ángulo y controla el torque de los motores, y el
+juego recibe el ángulo en tiempo real. Al terminar (o cancelar) envía la
+señal de FIN y cierra la conexión.
+
+Fin de la sesión:
+El juego termina apenas se recolecta o se deja pasar la última burbuja
+generada; no hay tiempo de espera adicional.
+
 Se lanza como proceso aparte desde main.py. Ejemplo manual:
 
     python juego.py --sesion-id 1 --usuario-id 2 --articulacion Rodilla \\
-        --modo-resistencia "Resistido - Medio" --flexiones-objetivo 5 \\
+        --modo-resistencia Medio --flexiones-objetivo 5 \\
         --extensiones-objetivo 5 --puerto ""
 
 (--puerto vacío = modo simulación, sin hardware real)
@@ -130,6 +142,7 @@ class JuegoRehabilitacion:
         self.usuario_id = usuario_id
         self.articulacion = articulacion
         self.modo_resistencia = modo_resistencia
+        self.nivel_resistencia = mc.NIVELES_RESISTENCIA[modo_resistencia]  # código 0-3 para el microcontrolador
         self.flexiones_objetivo = flexiones_objetivo
         self.extensiones_objetivo = extensiones_objetivo
 
@@ -142,7 +155,6 @@ class JuegoRehabilitacion:
 
         # Línea de tiempo completa: se genera UNA vez, antes de empezar a jugar.
         self.plan_burbujas, self.ciclos, self.duracion_ruta = self._generar_timeline()
-        self.tiempo_fin_juego = self.duracion_ruta + (ANCHO - FISH_X) / VELOCIDAD_SCROLL + 0.5
 
         # Ángulo actual (con signo: positivo = flexión, negativo = extensión),
         # actualizado desde el hilo de lectura serial.
@@ -168,6 +180,7 @@ class JuegoRehabilitacion:
         self.pantalla = None
         self.estado = "jugando"  # "jugando" -> "terminado"
         self.tiempo_inicio_sesion = None
+        self.duracion_final = None  # se fija al terminar, para congelar la escena
         self.tiempo_fin_estado = None
 
     # -- Configuración de la ruta y escala de pantalla --------------------------
@@ -296,7 +309,17 @@ class JuegoRehabilitacion:
     # -- Actualización por frame -------------------------------------------------
 
     def _tiempo_transcurrido(self):
+        if self.duracion_final is not None:
+            return self.duracion_final  # sesión terminada: la escena queda congelada
         return time.time() - self.tiempo_inicio_sesion
+
+    def _todas_burbujas_resueltas(self):
+        """
+        True cuando la última burbuja ya se recolectó o el pez ya pasó de
+        largo (y por lo tanto todas las anteriores también). Es la condición
+        de fin del juego.
+        """
+        return all(b["estado"] != "pendiente" for b in self.plan_burbujas)
 
     def _actualizar(self, dt):
         elapsed = self._tiempo_transcurrido()
@@ -368,22 +391,34 @@ class JuegoRehabilitacion:
     # -- Ciclo de vida de la sesión -------------------------------------------------
 
     def _finalizar_sesion(self, estado_final):
-        duracion_total = self._tiempo_transcurrido()
-        db.finalize_session(
-            self.sesion_id,
-            flexiones_completadas=self.flexiones_completadas,
-            extensiones_completadas=self.extensiones_completadas,
-            duracion_segundos=int(duracion_total),
-            puntuacion_flexion=self._calcular_porcentaje("flexion"),
-            puntuacion_extension=self._calcular_porcentaje("extension"),
-            ruta_informe=None,  # TODO: generar el informe formal y poner aquí su ruta local
-            estado=estado_final,
-        )
+        # La duración se mide antes de cerrar la conexión (que puede tardar).
+        self.duracion_final = time.time() - self.tiempo_inicio_sesion
+
+        # Lo primero es terminar la toma de datos y detener los motores.
         try:
             self.conexion.send_stop_signal()
             self.conexion.disconnect()
         except Exception as e:
             print(f"[juego] Aviso: no se pudo cerrar la conexión limpiamente: {e}")
+
+        # El juego termina apenas se resuelve la última burbuja, antes de que
+        # acabe la ventana de tiempo del último ciclo: se evalúan los ciclos
+        # que aún no lo estaban. (Si se cancela, los ciclos pendientes no cuentan.)
+        if estado_final == "completada":
+            for ciclo in self.ciclos:
+                if not ciclo["evaluado"]:
+                    self._evaluar_ciclo(ciclo)
+
+        db.finalize_session(
+            self.sesion_id,
+            flexiones_completadas=self.flexiones_completadas,
+            extensiones_completadas=self.extensiones_completadas,
+            duracion_segundos=int(self.duracion_final),
+            puntuacion_flexion=self._calcular_porcentaje("flexion"),
+            puntuacion_extension=self._calcular_porcentaje("extension"),
+            ruta_informe=None,  # TODO: generar el informe formal y poner aquí su ruta local
+            estado=estado_final,
+        )
 
         self.estado = "terminado"
         self.tiempo_fin_estado = time.time()
@@ -399,39 +434,91 @@ class JuegoRehabilitacion:
         fuente_grande = pygame.font.SysFont(None, 48)
 
         self.pez = Pez(FISH_X)
-        self.tiempo_inicio_sesion = time.time()
 
-        try:
-            self.conexion.connect()
-            self.conexion.start_listening()
-        except Exception as e:
-            print(f"[juego] No se pudo conectar con el microcontrolador: {e}")
+        if not self._conectar_e_iniciar(fuente):
             pygame.quit()
             sys.exit(1)
 
-        corriendo = True
-        while corriendo:
-            dt = reloj.tick(FPS) / 1000.0
+        try:
+            corriendo = True
+            while corriendo:
+                dt = reloj.tick(FPS) / 1000.0
 
-            for evento in pygame.event.get():
-                if evento.type == pygame.QUIT:
-                    if self.estado == "jugando":
-                        self._finalizar_sesion("cancelada")
-                    corriendo = False
+                for evento in pygame.event.get():
+                    if evento.type == pygame.QUIT:
+                        corriendo = False  # si aún se está jugando, se cancela en el finally
 
-            if self.estado == "jugando":
-                self._actualizar(dt)
-                if self._tiempo_transcurrido() >= self.tiempo_fin_juego:
-                    self._finalizar_sesion("completada")
+                if self.estado == "jugando":
+                    self._actualizar(dt)
+                    if self._todas_burbujas_resueltas():
+                        self._finalizar_sesion("completada")
 
-            elif self.estado == "terminado":
-                if time.time() - self.tiempo_fin_estado > 5:
-                    corriendo = False
+                elif self.estado == "terminado":
+                    if time.time() - self.tiempo_fin_estado > 5:
+                        corriendo = False
 
-            self._dibujar(fuente, fuente_grande)
+                self._dibujar(fuente, fuente_grande)
+                pygame.display.flip()
+        finally:
+            # Aunque se cierre la ventana o ocurra un error a medio juego, se
+            # garantiza enviar la señal de FIN (detiene la toma de datos y los motores).
+            try:
+                if self.estado == "jugando":
+                    self._finalizar_sesion("cancelada")
+            finally:
+                pygame.quit()
+
+    # -- Comunicación inicial con el microcontrolador ------------------------------------
+
+    def _conectar_e_iniciar(self, fuente):
+        """
+        Abre la conexión, envía la señal de INICIO con el nivel de resistencia
+        y comienza a escuchar el ángulo. Devuelve True si todo salió bien. Si
+        falla, muestra el error en pantalla y marca la sesión como cancelada.
+        """
+        self._mostrar_mensaje("Conectando con el microcontrolador...", fuente)
+        try:
+            self.conexion.connect()
+            self.conexion.send_start_signal(self.nivel_resistencia)
+            self.conexion.start_listening()
+        except Exception as e:
+            print(f"[juego] No se pudo iniciar la comunicación: {e}")
+            try:
+                self.conexion.disconnect()
+            except Exception:
+                pass
+            db.finalize_session(self.sesion_id, 0, 0, 0, estado="cancelada")
+            self._mostrar_mensaje(
+                ["No se pudo conectar con el microcontrolador.", str(e)[:90]],
+                fuente, segundos=6
+            )
+            return False
+
+        # La línea de tiempo del juego arranca cuando ya hay comunicación
+        # (connect() puede tardar un par de segundos en un puerto real).
+        self.tiempo_inicio_sesion = time.time()
+        return True
+
+    def _mostrar_mensaje(self, lineas, fuente, segundos=0):
+        """Muestra un mensaje centrado; si segundos > 0 lo mantiene ese tiempo."""
+        if isinstance(lineas, str):
+            lineas = [lineas]
+        fin = time.time() + segundos
+        while True:
+            self.pantalla.fill(COLOR_FONDO_ABAJO)
+            for i, linea in enumerate(lineas):
+                texto = fuente.render(linea, True, COLOR_TEXTO)
+                rect = texto.get_rect(center=(ANCHO // 2, ALTO // 2 - 20 + i * 36))
+                self.pantalla.blit(texto, rect)
             pygame.display.flip()
 
-        pygame.quit()
+            if time.time() >= fin:
+                pygame.event.pump()
+                return
+            for evento in pygame.event.get():
+                if evento.type == pygame.QUIT:
+                    return
+            time.sleep(0.05)
 
     # -- Dibujo -------------------------------------------------------------------------
 
@@ -517,7 +604,7 @@ def main():
     parser.add_argument("--sesion-id", type=int, required=True)
     parser.add_argument("--usuario-id", type=int, required=True)
     parser.add_argument("--articulacion", required=True, choices=["Rodilla", "Tobillo"])
-    parser.add_argument("--modo-resistencia", required=True)
+    parser.add_argument("--modo-resistencia", required=True, choices=list(mc.NIVELES_RESISTENCIA))
     parser.add_argument("--flexiones-objetivo", type=int, required=True)
     parser.add_argument("--extensiones-objetivo", type=int, required=True)
     parser.add_argument("--puerto", default="", help="Puerto serial. Vacío = modo simulación.")
