@@ -10,7 +10,10 @@ Flujo actual:
 3. Si el usuario es de tipo "medico" -> pantalla de bienvenida temporal
    (se desarrollará después)
 
-La comunicación con el microcontrolador NO está incluida todavía.
+Al iniciar la sesión, la interfaz crea el registro en la base de datos y
+lanza el juego (juego.py). Es el juego quien se comunica con el
+microcontrolador: envía la señal de inicio con el nivel de resistencia,
+recibe el ángulo en tiempo real y envía la señal de fin al terminar.
 
 Diseño visual:
 - Ventana en tamaño completo de pantalla, pero SIN ocultar la barra de
@@ -23,10 +26,26 @@ Diseño visual:
 - Formularios centrados en tarjetas, con letra más grande.
 """
 
+import os
+import sys
+import subprocess
+
 import tkinter as tk
 from tkinter import ttk, messagebox, font as tkfont
 
-import DataBase as db
+import db_manager as db
+import microcontroller_comm as mc
+
+# matplotlib es opcional: si no está instalado, el panel médico funciona
+# igual, solo que sin el gráfico de progreso (se avisa con un mensaje).
+try:
+    import matplotlib
+    matplotlib.use("TkAgg")
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    MATPLOTLIB_DISPONIBLE = True
+except ImportError:
+    MATPLOTLIB_DISPONIBLE = False
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +73,7 @@ FONT_PREFERENCES = [
 # ---------------------------------------------------------------------------
 
 ARTICULACIONES = ["Rodilla", "Tobillo"]
-MODOS_RESISTENCIA = ["Cero", "Bajo", "Medio", "Alto"]
+MODOS_RESISTENCIA = list(mc.NIVELES_RESISTENCIA)  # "Sin resistencia", "Bajo", "Medio", "Alto"
 
 
 class RehabApp(tk.Tk):
@@ -164,6 +183,21 @@ class RehabApp(tk.Tk):
             font=self.font(12), borderwidth=1, relief="solid", padding=(12, 8)
         )
         style.map("Secondary.TButton", foreground=[("active", TEXT_COLOR)])
+
+        # Tablas (Treeview) - usadas en el panel médico para pacientes y sesiones
+        style.configure(
+            "Treeview", background=CARD_COLOR, fieldbackground=CARD_COLOR,
+            foreground=TEXT_COLOR, font=self.font(12), rowheight=30, borderwidth=0
+        )
+        style.configure(
+            "Treeview.Heading", background=ACCENT_COLOR, foreground="white",
+            font=self.font(12, "bold"), padding=8
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", ACCENT_COLOR)],
+            foreground=[("selected", "white")]
+        )
 
     # -- Navegación entre pantallas ---------------------------------------
 
@@ -342,12 +376,33 @@ class RehabConfigScreen(ttk.Frame):
             state="readonly", width=33, style="App.TCombobox", font=controller.font(13)
         ).pack(pady=(4, 18), ipady=4)
 
-        ttk.Label(card, text="Cantidad de repeticiones (extensiones y flexiones)", style="Card.TLabel").pack(anchor="w")
-        self.repeticiones_var = tk.StringVar(value="10")
+        ttk.Label(
+            card, text="Indica cuántas flexiones y cuántas extensiones quieres realizar.\n"
+                       "Puedes dejar una en 0 si solo quieres trabajar la otra.",
+            style="Subtitle.TLabel", justify="left"
+        ).pack(anchor="w", pady=(0, 14))
+
+        ttk.Label(card, text="Cantidad de flexiones", style="Card.TLabel").pack(anchor="w")
+        self.flexiones_var = tk.StringVar(value="10")
         ttk.Spinbox(
-            card, from_=1, to=100, textvariable=self.repeticiones_var,
+            card, from_=0, to=100, textvariable=self.flexiones_var,
+            width=31, style="App.TSpinbox", font=controller.font(13)
+        ).pack(pady=(4, 18), ipady=4)
+
+        ttk.Label(card, text="Cantidad de extensiones", style="Card.TLabel").pack(anchor="w")
+        self.extensiones_var = tk.StringVar(value="10")
+        ttk.Spinbox(
+            card, from_=0, to=100, textvariable=self.extensiones_var,
             width=31, style="App.TSpinbox", font=controller.font(13)
         ).pack(pady=(4, 30), ipady=4)
+
+        ttk.Label(card, text="Puerto del microcontrolador", style="Card.TLabel").pack(anchor="w")
+        self.puerto_entry = ttk.Entry(card, width=34, style="App.TEntry", font=controller.font(13))
+        self.puerto_entry.pack(pady=(4, 2), ipady=4)
+        ttk.Label(
+            card, text="Déjalo vacío para usar modo simulación (sin hardware).",
+            style="Subtitle.TLabel"
+        ).pack(anchor="w", pady=(0, 20))
 
         ttk.Button(
             card, text="Iniciar sesión de rehabilitación",
@@ -363,50 +418,297 @@ class RehabConfigScreen(ttk.Frame):
         modo_resistencia = self.modo_resistencia_var.get()
 
         try:
-            repeticiones_objetivo = int(self.repeticiones_var.get())
-            if repeticiones_objetivo <= 0:
+            flexiones_objetivo = int(self.flexiones_var.get())
+            extensiones_objetivo = int(self.extensiones_var.get())
+            if flexiones_objetivo < 0 or extensiones_objetivo < 0:
                 raise ValueError
         except ValueError:
-            messagebox.showwarning("Dato inválido", "La cantidad de repeticiones debe ser un número positivo.")
+            messagebox.showwarning("Dato inválido", "Las cantidades deben ser números enteros válidos (0 o más).")
             return
 
+        if flexiones_objetivo == 0 and extensiones_objetivo == 0:
+            messagebox.showwarning(
+                "Faltan datos",
+                "Debes ingresar un valor mayor a 0 en al menos uno de los dos campos "
+                "(flexiones o extensiones)."
+            )
+            return
+
+        puerto = self.puerto_entry.get().strip()
         user_id = self.controller.current_user["id"]
 
         # Se crea la sesión (estado "en_progreso") ANTES de lanzar el juego.
-        # El sesion_id resultante es lo que se le pasará al juego para que
-        # registre ahí cada repetición (db.save_repetition) y, al terminar,
-        # el resumen final (db.finalize_session).
-        sesion_id = db.create_session(user_id, articulacion, modo_resistencia, repeticiones_objetivo)
+        # El juego recibe el sesion_id y la configuración; es él quien abre la
+        # conexión con el microcontrolador, envía la señal de inicio (con el
+        # nivel de resistencia), registra cada repetición (db.save_repetition),
+        # envía la señal de fin y guarda el resumen (db.finalize_session).
+        sesion_id = db.create_session(user_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo)
 
-        # TODO: lanzar aquí el juego como proceso aparte, pasándole sesion_id,
-        # articulacion, modo_resistencia y repeticiones_objetivo.
-        # Ejemplo futuro: subprocess.Popen(["python", "juego.py", "--sesion-id", str(sesion_id)])
-
-        messagebox.showinfo(
-            "Sesión creada",
-            f"Articulación: {articulacion}\n"
-            f"Modo de resistencia: {modo_resistencia}\n"
-            f"Repeticiones objetivo: {repeticiones_objetivo}\n\n"
-            f"ID de sesión: {sesion_id}\n"
-            "(El juego todavía no está conectado a esta pantalla)"
-        )
+        ruta_juego = os.path.join(os.path.dirname(os.path.abspath(__file__)), "juego.py")
+        comando = [
+            sys.executable, ruta_juego,
+            "--sesion-id", str(sesion_id),
+            "--usuario-id", str(user_id),
+            "--articulacion", articulacion,
+            "--modo-resistencia", modo_resistencia,
+            "--flexiones-objetivo", str(flexiones_objetivo),
+            "--extensiones-objetivo", str(extensiones_objetivo),
+            "--puerto", puerto,
+        ]
+        try:
+            subprocess.Popen(comando)
+        except Exception as e:
+            db.finalize_session(sesion_id, 0, 0, 0, estado="cancelada")
+            messagebox.showerror("Error al iniciar el juego", f"No se pudo lanzar juego.py:\n{e}")
+            return
 
 
 # ---------------------------------------------------------------------------
-# Pantalla temporal para usuario "médico"
+# Pantalla: Panel del médico (lista de pacientes + historial + detalle)
 # ---------------------------------------------------------------------------
 
 class MedicoHomeScreen(ttk.Frame):
+    """
+    Panel de consulta para el terapeuta:
+    - Izquierda: lista de todos los usuarios "final" (pacientes).
+    - Centro-arriba: historial de sesiones del paciente seleccionado.
+    - Centro-abajo: detalle de la sesión seleccionada (resumen + gráfico de
+      progreso por repetición). Si la sesión tiene un informe guardado en
+      una ruta local, se puede abrir con el visor/app predeterminada del
+      sistema operativo.
+    """
+
     def __init__(self, parent, controller):
         super().__init__(parent, style="App.TFrame")
+        self.controller = controller
         user = controller.current_user
 
-        card = controller.build_centered_card(self, padding=(55, 45))
+        self._pacientes_map = {}   # item_id del Treeview -> usuario_id
+        self._sesiones_map = {}    # item_id del Treeview -> sesion_id
 
-        ttk.Label(card, text=f"Bienvenido/a, Dr(a). {user['nombre_completo']}", style="CardTitle.TLabel").pack(pady=(0, 10))
-        ttk.Label(card, text="El panel de médico se desarrollará próximamente.", style="Subtitle.TLabel").pack(pady=(0, 30))
+        # -- Encabezado --
+        header = ttk.Frame(self, style="App.TFrame")
+        header.pack(fill="x", padx=30, pady=(25, 15))
+        ttk.Label(header, text=f"Panel del Dr(a). {user['nombre_completo']}", style="Title.TLabel").pack(side="left")
+        ttk.Button(header, text="Cerrar sesión", style="Secondary.TButton", command=controller.logout).pack(side="right")
 
-        ttk.Button(card, text="Cerrar sesión", style="Secondary.TButton", command=controller.logout).pack()
+        body = ttk.Frame(self, style="App.TFrame")
+        body.pack(fill="both", expand=True, padx=30, pady=(0, 25))
+
+        # -- Columna izquierda: pacientes --
+        pacientes_card = ttk.Frame(body, style="Card.TFrame", padding=18)
+        pacientes_card.pack(side="left", fill="y", padx=(0, 15))
+
+        ttk.Label(pacientes_card, text="Pacientes", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 12))
+
+        self.patients_tree = ttk.Treeview(
+            pacientes_card, columns=("nombre",), show="headings",
+            height=22, selectmode="browse"
+        )
+        self.patients_tree.heading("nombre", text="Nombre")
+        self.patients_tree.column("nombre", width=210)
+        self.patients_tree.pack(fill="y", expand=True)
+        self.patients_tree.bind("<<TreeviewSelect>>", self._on_patient_selected)
+
+        # -- Columna derecha: sesiones + detalle --
+        right = ttk.Frame(body, style="App.TFrame")
+        right.pack(side="left", fill="both", expand=True)
+
+        sesiones_card = ttk.Frame(right, style="Card.TFrame", padding=18)
+        sesiones_card.pack(fill="x", pady=(0, 15))
+
+        ttk.Label(sesiones_card, text="Historial de sesiones", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 12))
+
+        columnas = ("fecha", "articulacion", "modo", "flexiones", "extensiones", "pct_flexion", "pct_extension", "duracion", "estado")
+        encabezados = {
+            "fecha": "Fecha", "articulacion": "Articulación", "modo": "Modo",
+            "flexiones": "Flexiones", "extensiones": "Extensiones",
+            "pct_flexion": "% Flexión", "pct_extension": "% Extensión",
+            "duracion": "Duración (s)", "estado": "Estado"
+        }
+        self.sessions_tree = ttk.Treeview(
+            sesiones_card, columns=columnas, show="headings", height=7, selectmode="browse"
+        )
+        for col in columnas:
+            self.sessions_tree.heading(col, text=encabezados[col])
+            self.sessions_tree.column(col, width=110, anchor="center")
+        self.sessions_tree.pack(fill="x")
+        self.sessions_tree.bind("<<TreeviewSelect>>", self._on_session_selected)
+
+        detalle_card = ttk.Frame(right, style="Card.TFrame", padding=18)
+        detalle_card.pack(fill="both", expand=True)
+
+        ttk.Label(detalle_card, text="Detalle de la sesión", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 12))
+
+        self.detail_placeholder = ttk.Label(
+            detalle_card, text="Selecciona un paciente y luego una sesión para ver el detalle.",
+            style="Subtitle.TLabel"
+        )
+        self.detail_placeholder.pack(anchor="w")
+
+        self.detail_content = ttk.Frame(detalle_card, style="Card.TFrame")
+        self.detail_content.pack(fill="both", expand=True, pady=(10, 0))
+
+        self._load_patients()
+
+    # -- Carga de datos ----------------------------------------------------
+
+    def _load_patients(self):
+        for row in self.patients_tree.get_children():
+            self.patients_tree.delete(row)
+        self._pacientes_map.clear()
+
+        pacientes = db.get_all_users(tipo_usuario="final")
+        for p in pacientes:
+            item_id = self.patients_tree.insert("", "end", values=(p["nombre_completo"],))
+            self._pacientes_map[item_id] = p["id"]
+
+    def _on_patient_selected(self, event):
+        seleccion = self.patients_tree.selection()
+        if not seleccion:
+            return
+        usuario_id = self._pacientes_map.get(seleccion[0])
+        self._load_sessions(usuario_id)
+        self._clear_detail()
+
+    def _load_sessions(self, usuario_id):
+        for row in self.sessions_tree.get_children():
+            self.sessions_tree.delete(row)
+        self._sesiones_map.clear()
+
+        # solo_completadas=False para que el terapeuta también vea sesiones
+        # en progreso o canceladas, no solo las terminadas.
+        sesiones = db.get_sessions_by_user(usuario_id, solo_completadas=False)
+        for s in sesiones:
+            flex_comp = s["flexiones_completadas"] if s["flexiones_completadas"] is not None else "-"
+            ext_comp = s["extensiones_completadas"] if s["extensiones_completadas"] is not None else "-"
+            pct_flex = f"{s['puntuacion_flexion']:.0f}%" if s["puntuacion_flexion"] is not None else "-"
+            pct_ext = f"{s['puntuacion_extension']:.0f}%" if s["puntuacion_extension"] is not None else "-"
+
+            item_id = self.sessions_tree.insert("", "end", values=(
+                s["fecha_inicio"].replace("T", " "),
+                s["articulacion"],
+                s["modo_resistencia"],
+                f"{flex_comp}/{s['flexiones_objetivo']}",
+                f"{ext_comp}/{s['extensiones_objetivo']}",
+                pct_flex,
+                pct_ext,
+                s["duracion_segundos"] if s["duracion_segundos"] is not None else "-",
+                s["estado"],
+            ))
+            self._sesiones_map[item_id] = s["id"]
+
+    def _on_session_selected(self, event):
+        seleccion = self.sessions_tree.selection()
+        if not seleccion:
+            return
+        sesion_id = self._sesiones_map.get(seleccion[0])
+        self._show_session_detail(sesion_id)
+
+    # -- Panel de detalle ----------------------------------------------------
+
+    def _clear_detail(self):
+        for widget in self.detail_content.winfo_children():
+            widget.destroy()
+        self.detail_placeholder.pack(anchor="w")
+
+    def _show_session_detail(self, sesion_id):
+        for widget in self.detail_content.winfo_children():
+            widget.destroy()
+        self.detail_placeholder.pack_forget()
+
+        resumen = db.get_session_summary(sesion_id)
+        repeticiones = db.get_session_repetitions(sesion_id)
+
+        info_frame = ttk.Frame(self.detail_content, style="Card.TFrame")
+        info_frame.pack(fill="x", pady=(0, 10))
+
+        flex_comp = resumen["flexiones_completadas"] if resumen["flexiones_completadas"] is not None else "-"
+        ext_comp = resumen["extensiones_completadas"] if resumen["extensiones_completadas"] is not None else "-"
+        pct_flex = f"{resumen['puntuacion_flexion']:.0f}%" if resumen["puntuacion_flexion"] is not None else "-"
+        pct_ext = f"{resumen['puntuacion_extension']:.0f}%" if resumen["puntuacion_extension"] is not None else "-"
+        duracion = resumen["duracion_segundos"] if resumen["duracion_segundos"] is not None else "-"
+
+        info_texto = (
+            f"Flexiones: {flex_comp}/{resumen['flexiones_objetivo']} ({pct_flex})    "
+            f"Extensiones: {ext_comp}/{resumen['extensiones_objetivo']} ({pct_ext})    "
+            f"Duración: {duracion} s    Estado: {resumen['estado']}"
+        )
+        ttk.Label(info_frame, text=info_texto, style="Card.TLabel").pack(anchor="w")
+
+        if resumen.get("ruta_informe"):
+            ttk.Button(
+                info_frame, text="Abrir informe guardado", style="Link.TButton",
+                command=lambda: self._abrir_archivo(resumen["ruta_informe"])
+            ).pack(anchor="w", pady=(6, 0))
+
+        if not repeticiones:
+            ttk.Label(
+                self.detail_content, text="Esta sesión todavía no tiene repeticiones registradas.",
+                style="Subtitle.TLabel"
+            ).pack(anchor="w", pady=(10, 0))
+            return
+
+        if MATPLOTLIB_DISPONIBLE:
+            self._draw_chart(repeticiones)
+        else:
+            ttk.Label(
+                self.detail_content,
+                text="Instala 'matplotlib' (pip install matplotlib) para ver aquí el gráfico de progreso.",
+                style="Subtitle.TLabel"
+            ).pack(anchor="w", pady=(10, 0))
+
+    def _draw_chart(self, repeticiones):
+        """
+        Gráfico de ángulo máx. por repetición dentro de la sesión.
+        Flexión y extensión se grafican como series independientes, cada una
+        con su propia numeración de repetición (una sesión puede tener solo
+        una de las dos, o ambas con cantidades distintas).
+        """
+        flexion = [r for r in repeticiones if r["tipo_movimiento"] == "flexion"]
+        extension = [r for r in repeticiones if r["tipo_movimiento"] == "extension"]
+
+        fig = Figure(figsize=(6, 3), dpi=100)
+        fig.patch.set_facecolor(CARD_COLOR)
+        ax = fig.add_subplot(111)
+        ax.set_facecolor(CARD_COLOR)
+
+        if flexion:
+            ax.plot(
+                [r["numero_repeticion"] for r in flexion],
+                [r["angulo_max"] for r in flexion],
+                marker="o", label="Flexión máx.", color=ACCENT_COLOR
+            )
+        if extension:
+            ax.plot(
+                [r["numero_repeticion"] for r in extension],
+                [r["angulo_max"] for r in extension],
+                marker="o", label="Extensión máx.", color="#B5651D"
+            )
+
+        ax.set_xlabel("N.º de repetición (por tipo)")
+        ax.set_ylabel("Ángulo (°)")
+        ax.legend()
+        fig.tight_layout()
+
+        canvas = FigureCanvasTkAgg(fig, master=self.detail_content)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+
+    def _abrir_archivo(self, ruta):
+        """Abre un archivo local (el informe formal) con la app predeterminada del sistema."""
+        if not ruta or not os.path.exists(ruta):
+            messagebox.showwarning("Archivo no encontrado", "No se encontró el informe guardado en la ruta indicada.")
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(ruta)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", ruta])
+            else:
+                subprocess.run(["xdg-open", ruta])
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir el archivo:\n{e}")
 
 
 # ---------------------------------------------------------------------------
