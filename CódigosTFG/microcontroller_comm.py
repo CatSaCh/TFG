@@ -1,23 +1,23 @@
 """
+microcontroller_comm.py
+-------------------------
 Maneja la comunicación serial con el microcontrolador durante una sesión de
 rehabilitación.
 
-Flujo general:
-    1. La interfaz (main.py), al iniciar una sesión de rehabilitación, abre
-       una conexión, envía la señal de INICIO (START) -- esto le indica al
-       microcontrolador que empiece a transmitir datos -- y LUEGO CIERRA el
-       puerto. Esto es importante: un puerto serial solo lo puede tener
-       abierto un proceso a la vez, y el juego (que corre aparte) necesita
-       poder abrirlo él mismo después.
-    2. El JUEGO (archivo aparte, pendiente de construir) abre su propia
-       conexión, escucha continuamente los datos (usándolos para la
-       visualización en tiempo real y para construir los informes), y al
-       terminar la sesión -- reps completadas o cancelación -- envía la
-       señal de FIN (STOP) y cierra su conexión.
+Flujo general (lo realiza el juego, juego.py):
+    1. Abre la conexión con el microcontrolador.
+    2. Envía la señal de INICIO junto con el nivel de resistencia (0-3). Con
+       esto el microcontrolador comienza a medir el ángulo y a controlar la
+       corriente de torque de los motores según esa resistencia.
+    3. Escucha continuamente las lecturas de ángulo (en un hilo aparte) para
+       mover al personaje en tiempo real y construir los informes.
+    4. Al terminar la sesión (o cancelarla) envía la señal de FIN, que detiene
+       la toma de datos y los motores, y cierra la conexión.
 
-Por ahora, este archivo se puede probar de forma aislada para ver los datos
-del microcontrolador impresos en consola, sin necesidad de la interfaz ni
-del juego:
+La interfaz principal (main.py) NO se comunica con el microcontrolador: solo
+lanza el juego pasándole la configuración de la sesión.
+
+Prueba aislada, para ver los datos en consola sin interfaz ni juego:
 
     python microcontroller_comm.py
 
@@ -25,21 +25,28 @@ Requiere la librería pyserial para conexión real (el modo simulación no la
 necesita):
     pip install pyserial
 
-Protocolo de datos asumido (ajustable cuando el firmware esté definido):
-    Cada línea que manda el microcontrolador es un JSON de una de estas formas:
+Protocolo asumido (ajustable cuando el firmware esté definido):
 
-    1) Calibración (una sola vez, al iniciar la lectura):
-       {"tipo": "calibracion"}
-       Marca la posición 0 / referencia (ej. rodilla a 90°, planta del pie
-       paralela al piso).
+    Comandos PC -> microcontrolador (una línea de texto terminada en salto de línea):
 
-    2) Lectura continua (mientras la articulación se mueve, ~10-20 Hz):
-       {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion"}
-       delta_angulo: grados de desplazamiento respecto a la referencia (positivo).
-       direccion: "flexion" o "extension".
+        START:<n>    Inicia la toma de datos y el control de torque.
+                     n = nivel de resistencia: 0 sin resistencia, 1 bajo,
+                     2 medio, 3 alto (ver NIVELES_RESISTENCIA).
+        STOP         Detiene la toma de datos y los motores.
 
-    El juego (juego.py) es quien decide cuándo una repetición terminó
-    (cuando delta_angulo regresa cerca de 0), no el microcontrolador.
+    Datos microcontrolador -> PC (una línea JSON por mensaje):
+
+        1) Calibración (una sola vez, tras recibir START):
+           {"tipo": "calibracion"}
+           Marca la posición 0 / referencia (ej. rodilla a 90°, planta del
+           pie paralela al piso).
+
+        2) Lectura continua (mientras la articulación se mueve, ~10-20 Hz):
+           {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion"}
+           delta_angulo: grados de desplazamiento respecto a la referencia (positivo).
+           direccion: "flexion" o "extension".
+
+    El juego es quien decide cuándo una repetición terminó, no el microcontrolador.
 """
 
 import json
@@ -54,10 +61,28 @@ except ImportError:
     PYSERIAL_DISPONIBLE = False
 
 
-# Comandos enviados al microcontrolador. Ajusta estos strings para que
+# Niveles de resistencia seleccionables en la interfaz y su código numérico,
+# que es el que recibe el microcontrolador para el lazo de control de torque.
+NIVELES_RESISTENCIA = {
+    "Sin resistencia": 0,
+    "Bajo": 1,
+    "Medio": 2,
+    "Alto": 3,
+}
+
+# Comandos enviados al microcontrolador. Ajusta estos formatos para que
 # coincidan con lo que el firmware espera recibir.
-COMANDO_INICIO = "START\n"
+COMANDO_INICIO = "START:{nivel}\n"
 COMANDO_FIN = "STOP\n"
+
+
+def validar_nivel_resistencia(nivel):
+    """Devuelve el nivel como entero si es válido (0-3); si no, lanza ValueError."""
+    if isinstance(nivel, bool) or not isinstance(nivel, int) or nivel not in NIVELES_RESISTENCIA.values():
+        raise ValueError(
+            f"Nivel de resistencia inválido: {nivel!r}. Debe ser un entero entre 0 y 3."
+        )
+    return nivel
 
 
 def listar_puertos_disponibles():
@@ -76,9 +101,9 @@ class MicrocontrollerConnection:
     Conexión serial real con el microcontrolador.
 
     Uso típico:
-        conexion = MicrocontrollerConnection(port="COM3")
+        conexion = MicrocontrollerConnection(port="COM3", on_data=mi_callback)
         conexion.connect()
-        conexion.send_start_signal()
+        conexion.send_start_signal(nivel_resistencia=2)
         conexion.start_listening()   # lee en un hilo aparte, no bloquea
         ...
         conexion.send_stop_signal()
@@ -125,13 +150,18 @@ class MicrocontrollerConnection:
 
     # -- Señales de inicio / fin --------------------------------------------
 
-    def send_start_signal(self):
-        """Le indica al microcontrolador que comience a transmitir datos."""
-        self._write(COMANDO_INICIO)
-        print("[microcontroller_comm] Señal de INICIO enviada.")
+    def send_start_signal(self, nivel_resistencia):
+        """
+        Le indica al microcontrolador que comience a medir el ángulo y a
+        controlar el torque de los motores con el nivel de resistencia dado
+        (entero de 0 a 3, ver NIVELES_RESISTENCIA).
+        """
+        nivel = validar_nivel_resistencia(nivel_resistencia)
+        self._write(COMANDO_INICIO.format(nivel=nivel))
+        print(f"[microcontroller_comm] Señal de INICIO enviada (resistencia {nivel}).")
 
     def send_stop_signal(self):
-        """Le indica al microcontrolador que detenga la transmisión de datos."""
+        """Le indica al microcontrolador que detenga la toma de datos y los motores."""
         self._write(COMANDO_FIN)
         print("[microcontroller_comm] Señal de FIN enviada.")
 
@@ -178,8 +208,8 @@ class MicrocontrollerConnection:
     @staticmethod
     def _parsear_linea(linea):
         """
-        Intenta interpretar la línea como JSON (recomendado en el firmware,
-        ej. {"angulo": 87.3}). Si no es JSON válido, devuelve el texto tal cual.
+        Intenta interpretar la línea como JSON (ver protocolo arriba). Si no
+        es JSON válido, devuelve el texto tal cual.
         """
         try:
             return json.loads(linea)
@@ -193,17 +223,18 @@ class MicrocontrollerConnection:
 
 class SimulatedConnection:
     """
-    Genera datos de ángulo simulados (oscilación tipo flexión/extensión) en
+    Genera lecturas de ángulo simuladas (oscilación tipo flexión/extensión) en
     vez de leer un puerto serial real. Expone exactamente los mismos métodos
     que MicrocontrollerConnection, así que se puede usar como reemplazo
-    directo mientras no tengas el hardware a la mano.
+    directo mientras no tengas el hardware a la mano. El nivel de resistencia
+    se valida y se muestra en consola, pero no afecta la simulación.
     """
 
     def __init__(self, on_data=None, on_error=None, frecuencia_hz=15, flexion_max=55, extension_max=50):
         """
         flexion_max / extension_max: grados máximos de desplazamiento simulado
-        en cada dirección (usa los mismos valores de ROM que configuraste para
-        la articulación, para que la simulación se vea realista en el juego).
+        en cada dirección (usa los mismos valores de ROM de la articulación,
+        para que la simulación se vea realista en el juego).
         """
         self.on_data = on_data
         self.on_error = on_error
@@ -215,15 +246,17 @@ class SimulatedConnection:
 
     def connect(self):
         print("[microcontroller_comm] (SIMULACIÓN) Conexión simulada establecida.")
-        if self.on_data:
-            self.on_data({"tipo": "calibracion"})
 
     def disconnect(self):
         self.stop_listening()
         print("[microcontroller_comm] (SIMULACIÓN) Conexión simulada cerrada.")
 
-    def send_start_signal(self):
-        print("[microcontroller_comm] (SIMULACIÓN) Señal de INICIO enviada.")
+    def send_start_signal(self, nivel_resistencia):
+        nivel = validar_nivel_resistencia(nivel_resistencia)
+        print(f"[microcontroller_comm] (SIMULACIÓN) Señal de INICIO enviada (resistencia {nivel}).")
+        # Como el firmware real, tras recibir START responde con la calibración.
+        if self.on_data:
+            self.on_data({"tipo": "calibracion"})
 
     def send_stop_signal(self):
         print("[microcontroller_comm] (SIMULACIÓN) Señal de FIN enviada.")
@@ -274,6 +307,9 @@ if __name__ == "__main__":
 
     usar_simulacion = input("¿Usar modo simulación (sin hardware real)? [s/n]: ").strip().lower() == "s"
 
+    print("Niveles de resistencia:", ", ".join(f"{v}={k}" for k, v in NIVELES_RESISTENCIA.items()))
+    nivel = int(input("Nivel de resistencia a enviar [0-3]: ").strip() or "0")
+
     if usar_simulacion:
         conexion = SimulatedConnection()
     else:
@@ -281,7 +317,7 @@ if __name__ == "__main__":
         conexion = MicrocontrollerConnection(port=puerto)
 
     conexion.connect()
-    conexion.send_start_signal()
+    conexion.send_start_signal(nivel)
     conexion.start_listening()
 
     try:
