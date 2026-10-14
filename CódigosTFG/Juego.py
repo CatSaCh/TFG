@@ -8,11 +8,14 @@ persona debe recolectar moviéndose correctamente.
 
 - Extensión  -> el pez sube
 - Flexión    -> el pez baja
-(convención interna; se puede invertir cambiando el signo en angulo_a_y)
+(La gráfica del panel del médico usa la convención clínica, con la flexión
+arriba de la referencia. Para invertir el sentido del pez, en angulo_a_y
+cambia "proporcion" por "(1 - proporcion)"; el punto de partida de las
+sesiones de un solo movimiento se invierte con él.)
 
 Mecánica (línea de tiempo programada):
 Cada repetición sigue un patrón de 4 fases con duración fija:
-    1. Reposo      (1 s)  -> sin burbujas, posición de referencia
+    1. Reposo      (1 s)  -> burbujas en la posición de referencia
     2. Transición   (2 s)  -> burbujas trazan el camino de 0° al ángulo objetivo
     3. Mantener     (2 s)  -> burbujas se mantienen en el ángulo objetivo
     4. Retorno      (2 s)  -> burbujas trazan el camino de regreso a 0°
@@ -33,6 +36,25 @@ microcontrolador mide el ángulo y controla el torque de los motores, y el
 juego recibe el ángulo en tiempo real. Al terminar (o cancelar) envía la
 señal de FIN y cierra la conexión.
 
+Inicio de la sesión:
+Al abrirse, el juego se conecta y envía la señal de INICIO; desde ahí el
+microcontrolador transmite y el pez ya sigue el ángulo real, para que la
+persona pueda ubicarse en reposo. Hay un conteo de 3 s (DURACION_CONTEO) y
+solo al terminar el conteo arranca el reloj de la sesión, la línea de
+tiempo de burbujas y el registro de muestras.
+
+Espaciado de burbujas:
+Las burbujas se colocan a distancia constante a lo largo del camino que
+dibujan en pantalla (DISTANCIA_ENTRE_BURBUJAS), no a intervalos de tiempo
+constantes, para que se vean igual de espaciadas en el movimiento y al
+mantener la posición.
+
+Recursos gráficos (opcionales):
+Si existe una carpeta "recursos" junto a este archivo, se usan las imágenes
+que haya dentro (ver ARCHIVO_FONDO y SPRITES). El pez y las burbujas pueden
+ser hojas de sprites animadas, con los cuadros en fila. Lo que falte se
+dibuja con formas simples, así que se pueden ir agregando de a poco.
+
 Fin de la sesión:
 El juego termina apenas se recolecta o se deja pasar la última burbuja
 generada; no hay tiempo de espera adicional.
@@ -46,7 +68,9 @@ Se lanza como proceso aparte desde main.py. Ejemplo manual:
 (--puerto vacío = modo simulación, sin hardware real)
 """
 
+import os
 import sys
+import math
 import time
 import argparse
 import threading
@@ -75,12 +99,45 @@ DURACION_RETORNO = 2.0
 DURACION_ACTIVA = DURACION_TRANSICION + DURACION_MANTENER + DURACION_RETORNO  # 6.0 s
 DURACION_CICLO = DURACION_REPOSO + DURACION_ACTIVA  # 7.0 s por repetición
 
-INTERVALO_BURBUJAS = 0.35       # segundos entre burbujas del rastro (más chico = más burbujas)
+DURACION_CONTEO = 3              # segundos de cuenta regresiva antes de empezar (3, 2, 1)
+
+# Las burbujas se colocan a distancia constante a lo largo del camino que
+# dibujan en pantalla (no a intervalos de tiempo constantes): así se ven igual
+# de espaciadas en la transición, al mantener la posición y en el retorno.
+DISTANCIA_ENTRE_BURBUJAS = 40    # píxeles entre burbujas consecutivas (más chico = más burbujas)
+PASO_MUESTREO_CAMINO = 0.01      # segundos; resolución con la que se recorre el camino al colocarlas
 RATIO_MINIMO_CICLO_VALIDO = 0.6  # % mínimo de burbujas recolectadas en un ciclo para contar como repetición válida
 
 RADIO_PEZ = 22
 RADIO_BURBUJA = 12
 RADIO_COLISION = RADIO_PEZ + RADIO_BURBUJA + 4  # un poco de margen extra
+
+# Recursos gráficos opcionales, en la carpeta "recursos" junto a este archivo.
+# Usa PNG con fondo transparente (excepto el fondo). Lo que no exista se dibuja
+# con formas simples. La colisión NO depende de las imágenes sino de
+# RADIO_PEZ / RADIO_BURBUJA: si usas sprites mucho más grandes o pequeños, ajusta esos radios.
+CARPETA_RECURSOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recursos")
+ARCHIVO_FONDO = "fondo.png"  # sin animación; se escala al tamaño de la ventana
+
+# Sprites, que pueden ser animados. Cada archivo es una hoja con los cuadros de
+# la animación en fila (de izquierda a derecha; si hay varias filas, se leen de
+# arriba hacia abajo). Un archivo con un solo cuadro es una imagen fija.
+# Formato: nombre -> (archivo, tamaño de cada cuadro en el archivo, tamaño con que se dibuja)
+#   - tamaño de cada cuadro: None = cuadros cuadrados (lado = alto de la imagen).
+#   - tamaño con que se dibuja: usa un múltiplo entero del cuadro (x2, x3...)
+#     para que el pixel art se vea nítido.
+SPRITES = {
+    "pez": ("pez.png", (32, 16), (96, 48)),                # debe mirar hacia la derecha
+    "burbuja": ("burbuja.png", None, (32, 32)),             # una sola burbuja para todos los movimientos
+    "burbuja_recolectada": ("burbuja_recolectada.png", None, (32, 32)),  # opcional: animación al recolectar
+}
+SUAVIZAR_IMAGENES = False  # False: pixel art (escalado nítido). True: ilustraciones (escalado suave)
+FPS_ANIMACION_PEZ = 8
+FPS_ANIMACION_BURBUJA = 6
+DURACION_ANIMACION_RECOLECTADA = 0.4  # segundos que dura la animación al recolectar una burbuja
+
+# Líneas de referencia de las 5 zonas. Conviene apagarlas (False) si el fondo ya tiene arte.
+MOSTRAR_ZONAS = True
 
 # Rango angular (ROM) de referencia por articulación, en grados respecto a
 # la posición 0.
@@ -95,11 +152,66 @@ COLOR_FONDO_ARRIBA = (28, 94, 134)
 COLOR_FONDO_ABAJO = (8, 42, 66)
 COLOR_PEZ = (255, 176, 59)
 COLOR_PEZ_DETALLE = (220, 130, 30)
-COLOR_BURBUJA_FLEXION = (255, 255, 255)
-COLOR_BURBUJA_EXTENSION = (160, 230, 255)
+COLOR_BURBUJA = (200, 235, 255)
 COLOR_BURBUJA_RECOLECTADA = (120, 255, 150)
 COLOR_ZONA_REFERENCIA = (255, 255, 255)
 COLOR_TEXTO = (255, 255, 255)
+
+
+def cargar_recursos():
+    """
+    Carga los recursos gráficos que existan en CARPETA_RECURSOS. Devuelve
+    {nombre: [cuadros]}: una animación es una lista de cuadros y una imagen
+    fija es una lista de uno solo. Los recursos que falten no aparecen (el
+    juego usa formas simples en su lugar). Debe llamarse después de crear la
+    ventana (convert_alpha lo requiere).
+    """
+    recursos = {}
+
+    def escalar(superficie, tamano):
+        if SUAVIZAR_IMAGENES:
+            return pygame.transform.smoothscale(superficie, tamano)
+        return pygame.transform.scale(superficie, tamano)
+
+    def cargar(archivo):
+        ruta = os.path.join(CARPETA_RECURSOS, archivo)
+        if not os.path.isfile(ruta):
+            return None
+        try:
+            return pygame.image.load(ruta).convert_alpha()
+        except pygame.error as e:
+            print(f"[juego] No se pudo cargar {archivo}: {e}")
+            return None
+
+    fondo = cargar(ARCHIVO_FONDO)
+    if fondo is not None:
+        recursos["fondo"] = [escalar(fondo, (ANCHO, ALTO))]
+
+    for nombre, (archivo, tamano_cuadro, tamano_dibujo) in SPRITES.items():
+        hoja = cargar(archivo)
+        if hoja is None:
+            continue
+        ancho, alto = hoja.get_size()
+        ancho_cuadro, alto_cuadro = tamano_cuadro or (alto, alto)  # None -> cuadros cuadrados
+        columnas, filas = ancho // ancho_cuadro, alto // alto_cuadro
+
+        if columnas == 0 or filas == 0:
+            cuadros = [hoja]  # imagen más chica que un cuadro: se usa completa
+        else:
+            if ancho % ancho_cuadro or alto % alto_cuadro:
+                print(f"[juego] Aviso: {archivo} mide {ancho}x{alto}, que no es múltiplo del "
+                      f"cuadro {ancho_cuadro}x{alto_cuadro}; revisa SPRITES.")
+            cuadros = [
+                hoja.subsurface((c * ancho_cuadro, f * alto_cuadro, ancho_cuadro, alto_cuadro))
+                for f in range(filas) for c in range(columnas)
+            ]
+        recursos[nombre] = [escalar(cuadro, tamano_dibujo) for cuadro in cuadros]
+
+    resumen = ", ".join(
+        f"{nombre} ({len(c)} cuadro{'s' if len(c) != 1 else ''})" for nombre, c in recursos.items()
+    )
+    print("[juego] Recursos gráficos cargados:", resumen or "ninguno (se usan formas simples)")
+    return recursos
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +227,10 @@ class Pez:
     def actualizar(self, y_objetivo):
         self.y += (y_objetivo - self.y) * 0.3  # suavizado simple
 
-    def dibujar(self, pantalla):
+    def dibujar(self, pantalla, imagen=None):
+        if imagen is not None:
+            pantalla.blit(imagen, imagen.get_rect(center=(int(self.x), int(self.y))))
+            return
         cuerpo = [
             (self.x - 22, self.y),
             (self.x + 22, self.y - 14),
@@ -161,6 +276,10 @@ class JuegoRehabilitacion:
         self._lock = threading.Lock()
         self.angulo_actual = 0.0
 
+        # Todas las lecturas recibidas durante la sesión: (tiempo_s, angulo, angulo_objetivo).
+        # Se guardan en la base de datos en bloque, al terminar.
+        self.muestras = []
+
         # Pico de ángulo alcanzado durante el ciclo activo actual (para guardar en la BD)
         self.angulo_pico_por_ciclo = {c["indice"]: 0.0 for c in self.ciclos}
 
@@ -178,7 +297,10 @@ class JuegoRehabilitacion:
             )
 
         self.pantalla = None
-        self.estado = "jugando"  # "jugando" -> "terminado"
+        self.estado = "conteo"  # "conteo" -> "jugando" -> "terminado"
+        self.tiempo_inicio_conteo = None
+        self.recursos = {}  # imágenes cargadas (ver cargar_recursos)
+        self.fuente_conteo = None
         self.tiempo_inicio_sesion = None
         self.duracion_final = None  # se fija al terminar, para congelar la escena
         self.tiempo_fin_estado = None
@@ -219,67 +341,60 @@ class JuegoRehabilitacion:
 
         angulo_recortado = max(minimo, min(maximo, angulo))
         proporcion = (angulo_recortado - minimo) / (maximo - minimo)
-        return MARGEN_VERTICAL + alto_util * (1 - proporcion)
+        # Extensión hacia arriba y flexión hacia abajo: el mínimo del rango
+        # (proporción 0, extensión máxima) queda arriba y el máximo (proporción 1,
+        # flexión máxima) abajo. Con un solo movimiento, la referencia queda en un
+        # extremo: solo flexión parte arriba y baja; solo extensión parte abajo y sube.
+        return MARGEN_VERTICAL + alto_util * proporcion
 
     # -- Generación de la línea de tiempo (burbujas + ciclos) ---------------------
 
     def _generar_timeline(self):
         """
-        Genera TODAS las burbujas de la sesión de una vez, siguiendo el patrón
-        reposo -> transición -> mantener -> retorno para cada ciclo de la ruta.
+        Genera TODAS las burbujas de la sesión de una vez, a lo largo del camino
+        guiado completo: reposo -> transición -> mantener -> retorno para cada
+        ciclo de la ruta. El reposo también lleva burbujas (en la posición de
+        referencia). Cada burbuja pertenece al ciclo en cuya ventana de tiempo cae.
         Devuelve (lista_de_burbujas, lista_de_ciclos, duracion_total_segundos).
         """
-        burbujas = []
-        ciclos = []
-        tiempo_cursor = 0.0
-
-        for indice, tipo in enumerate(self.ruta):
-            angulo_objetivo = self.flexion_max if tipo == "flexion" else -self.extension_max
-            inicio_activo = tiempo_cursor + DURACION_REPOSO
-            ids_burbujas_ciclo = []
-
-            # Transición: 0° -> ángulo objetivo
-            t = inicio_activo
-            fin_transicion = inicio_activo + DURACION_TRANSICION
-            while t < fin_transicion:
-                progreso = (t - inicio_activo) / DURACION_TRANSICION
-                angulo = progreso * angulo_objetivo
-                ids_burbujas_ciclo.append(len(burbujas))
-                burbujas.append(self._nueva_burbuja_plan(t, angulo, tipo, indice))
-                t += INTERVALO_BURBUJAS
-
-            # Mantener: quieto en el ángulo objetivo
-            inicio_mantener = fin_transicion
-            fin_mantener = inicio_mantener + DURACION_MANTENER
-            t = inicio_mantener
-            while t < fin_mantener:
-                ids_burbujas_ciclo.append(len(burbujas))
-                burbujas.append(self._nueva_burbuja_plan(t, angulo_objetivo, tipo, indice))
-                t += INTERVALO_BURBUJAS
-
-            # Retorno: ángulo objetivo -> 0°
-            inicio_retorno = fin_mantener
-            fin_retorno = inicio_retorno + DURACION_RETORNO
-            t = inicio_retorno
-            while t < fin_retorno:
-                progreso = (t - inicio_retorno) / DURACION_RETORNO
-                angulo = angulo_objetivo * (1 - progreso)
-                ids_burbujas_ciclo.append(len(burbujas))
-                burbujas.append(self._nueva_burbuja_plan(t, angulo, tipo, indice))
-                t += INTERVALO_BURBUJAS
-
-            ciclos.append({
+        ciclos = [
+            {
                 "indice": indice,
                 "tipo": tipo,
-                "ids_burbujas": ids_burbujas_ciclo,
-                "inicio": tiempo_cursor,
-                "fin": tiempo_cursor + DURACION_CICLO,
+                "ids_burbujas": [],
+                "inicio": indice * DURACION_CICLO,
+                "fin": (indice + 1) * DURACION_CICLO,
                 "evaluado": False,
-            })
+            }
+            for indice, tipo in enumerate(self.ruta)
+        ]
+        duracion_total = len(ciclos) * DURACION_CICLO
 
-            tiempo_cursor += DURACION_CICLO
+        # Las burbujas se colocan a distancia constante a lo largo del camino que
+        # dibujan en pantalla (avance horizontal por el scroll + cambio de altura),
+        # no a intervalos de tiempo constantes. Así quedan igual de espaciadas en
+        # el reposo, la transición, al mantener y en el retorno, y también entre
+        # un ciclo y el siguiente. La primera queda una separación por delante del pez.
+        burbujas = []
+        y_anterior = self.angulo_a_y(0.0)  # la sesión empieza en reposo
+        recorrido = 0.0                    # distancia recorrida desde la última burbuja
+        pasos = int(round(duracion_total / PASO_MUESTREO_CAMINO))
 
-        return burbujas, ciclos, tiempo_cursor
+        for k in range(1, pasos + 1):
+            t = k * PASO_MUESTREO_CAMINO
+            ciclo = ciclos[min(int(t // DURACION_CICLO), len(ciclos) - 1)]
+            angulo_objetivo = self.flexion_max if ciclo["tipo"] == "flexion" else -self.extension_max
+            angulo = self._angulo_guia(angulo_objetivo, t - ciclo["inicio"])
+            y = self.angulo_a_y(angulo)
+
+            recorrido += math.hypot(VELOCIDAD_SCROLL * PASO_MUESTREO_CAMINO, y - y_anterior)
+            y_anterior = y
+            if recorrido >= DISTANCIA_ENTRE_BURBUJAS:
+                recorrido -= DISTANCIA_ENTRE_BURBUJAS
+                ciclo["ids_burbujas"].append(len(burbujas))
+                burbujas.append(self._nueva_burbuja_plan(t, angulo, ciclo["tipo"], ciclo["indice"]))
+
+        return burbujas, ciclos, duracion_total
 
     def _nueva_burbuja_plan(self, tiempo_programado, angulo, tipo, ciclo_indice):
         return {
@@ -288,6 +403,7 @@ class JuegoRehabilitacion:
             "tipo": tipo,
             "ciclo": ciclo_indice,
             "estado": "pendiente",  # pendiente -> recolectada | perdida
+            "t_recolectada": None,  # time.time() del momento en que se recolectó
         }
 
     # -- Recepción de datos del microcontrolador (hilo aparte) --------------------
@@ -299,8 +415,15 @@ class JuegoRehabilitacion:
             delta = abs(dato.get("delta_angulo", 0.0))
             direccion = dato.get("direccion")
             signo = 1 if direccion == "flexion" else -1
+            angulo = signo * delta
             with self._lock:
-                self.angulo_actual = signo * delta
+                self.angulo_actual = angulo
+                # Cada lectura recibida es una muestra para la gráfica y el informe
+                # (solo mientras la sesión está en curso).
+                if (self.estado == "jugando" and self.duracion_final is None
+                        and self.tiempo_inicio_sesion is not None):
+                    t = time.time() - self.tiempo_inicio_sesion
+                    self.muestras.append((round(t, 3), angulo, self._angulo_objetivo_en(t)))
 
     def _leer_angulo_actual(self):
         with self._lock:
@@ -311,6 +434,8 @@ class JuegoRehabilitacion:
     def _tiempo_transcurrido(self):
         if self.duracion_final is not None:
             return self.duracion_final  # sesión terminada: la escena queda congelada
+        if self.tiempo_inicio_sesion is None:
+            return 0.0  # durante el conteo la sesión aún no empieza
         return time.time() - self.tiempo_inicio_sesion
 
     def _todas_burbujas_resueltas(self):
@@ -331,7 +456,11 @@ class JuegoRehabilitacion:
         ciclo_activo = self._ciclo_activo_en(elapsed)
         if ciclo_activo is not None:
             idx = ciclo_activo["indice"]
-            self.angulo_pico_por_ciclo[idx] = max(self.angulo_pico_por_ciclo[idx], abs(angulo_actual))
+            # Solo cuenta el movimiento en la dirección del ciclo (flexión = ángulo
+            # positivo, extensión = negativo); si no, en una sesión con ambos
+            # movimientos el pico de uno se confundiría con el del otro.
+            en_direccion = angulo_actual if ciclo_activo["tipo"] == "flexion" else -angulo_actual
+            self.angulo_pico_por_ciclo[idx] = max(self.angulo_pico_por_ciclo[idx], en_direccion)
 
         # Revisar colisión / pérdida de cada burbuja pendiente
         for burbuja in self.plan_burbujas:
@@ -342,6 +471,7 @@ class JuegoRehabilitacion:
             distancia = ((x - self.pez.x) ** 2 + (burbuja["y"] - self.pez.y) ** 2) ** 0.5
             if distancia <= RADIO_COLISION:
                 burbuja["estado"] = "recolectada"
+                burbuja["t_recolectada"] = time.time()
                 continue
 
             if x < FISH_X - RADIO_COLISION:
@@ -352,11 +482,52 @@ class JuegoRehabilitacion:
             if not ciclo["evaluado"] and elapsed >= ciclo["fin"]:
                 self._evaluar_ciclo(ciclo)
 
+    def _actualizar_conteo(self):
+        # Durante el conteo el pez ya sigue el ángulo real, para que la persona
+        # pueda ubicarse en la posición de reposo. Todavía no hay colisiones,
+        # ni reloj de sesión, ni registro de muestras.
+        self.pez.actualizar(self.angulo_a_y(self._leer_angulo_actual()))
+
+        if time.time() - self.tiempo_inicio_conteo >= DURACION_CONTEO:
+            # Primero el reloj y luego el estado: el hilo de lectura empieza a
+            # registrar muestras apenas el estado es "jugando".
+            self.tiempo_inicio_sesion = time.time()
+            self.estado = "jugando"
+
     def _ciclo_activo_en(self, elapsed):
         for ciclo in self.ciclos:
             if ciclo["inicio"] <= elapsed < ciclo["fin"]:
                 return ciclo
         return None
+
+    @staticmethod
+    def _angulo_guia(angulo_objetivo, offset):
+        """
+        Ángulo que indica el camino guiado 'offset' segundos después de iniciar
+        un ciclo (patrón reposo -> transición -> mantener -> retorno). Es la
+        única definición del camino guiado: la usan el trazado de burbujas
+        (_generar_timeline) y el registro de muestras.
+        """
+        if offset < DURACION_REPOSO:
+            return 0.0
+        offset -= DURACION_REPOSO
+        if offset < DURACION_TRANSICION:
+            return angulo_objetivo * offset / DURACION_TRANSICION
+        offset -= DURACION_TRANSICION
+        if offset < DURACION_MANTENER:
+            return angulo_objetivo
+        offset -= DURACION_MANTENER
+        if offset < DURACION_RETORNO:
+            return angulo_objetivo * (1 - offset / DURACION_RETORNO)
+        return 0.0
+
+    def _angulo_objetivo_en(self, t):
+        """Ángulo que indica el camino guiado en el instante t de la sesión (0 fuera de los ciclos)."""
+        ciclo = self._ciclo_activo_en(t)
+        if ciclo is None:
+            return 0.0
+        objetivo = self.flexion_max if ciclo["tipo"] == "flexion" else -self.extension_max
+        return self._angulo_guia(objetivo, t - ciclo["inicio"])
 
     def _evaluar_ciclo(self, ciclo):
         ciclo["evaluado"] = True
@@ -392,7 +563,7 @@ class JuegoRehabilitacion:
 
     def _finalizar_sesion(self, estado_final):
         # La duración se mide antes de cerrar la conexión (que puede tardar).
-        self.duracion_final = time.time() - self.tiempo_inicio_sesion
+        self.duracion_final = self._tiempo_transcurrido()
 
         # Lo primero es terminar la toma de datos y detener los motores.
         try:
@@ -408,6 +579,16 @@ class JuegoRehabilitacion:
             for ciclo in self.ciclos:
                 if not ciclo["evaluado"]:
                     self._evaluar_ciclo(ciclo)
+
+        # Curva completa de movimiento: se guarda en bloque, una sola vez. (La
+        # lectura ya se detuvo con disconnect(), así que la lista no cambia.) Si
+        # esto fallara, igual se guarda el resumen de la sesión.
+        with self._lock:
+            muestras = list(self.muestras)
+        try:
+            db.save_samples(self.sesion_id, muestras)
+        except Exception as e:
+            print(f"[juego] Aviso: no se pudieron guardar las muestras de ángulo: {e}")
 
         db.finalize_session(
             self.sesion_id,
@@ -432,6 +613,8 @@ class JuegoRehabilitacion:
         reloj = pygame.time.Clock()
         fuente = pygame.font.SysFont(None, 26)
         fuente_grande = pygame.font.SysFont(None, 48)
+        self.fuente_conteo = pygame.font.SysFont(None, 220)
+        self.recursos = cargar_recursos()
 
         self.pez = Pez(FISH_X)
 
@@ -448,7 +631,10 @@ class JuegoRehabilitacion:
                     if evento.type == pygame.QUIT:
                         corriendo = False  # si aún se está jugando, se cancela en el finally
 
-                if self.estado == "jugando":
+                if self.estado == "conteo":
+                    self._actualizar_conteo()
+
+                elif self.estado == "jugando":
                     self._actualizar(dt)
                     if self._todas_burbujas_resueltas():
                         self._finalizar_sesion("completada")
@@ -463,7 +649,7 @@ class JuegoRehabilitacion:
             # Aunque se cierre la ventana o ocurra un error a medio juego, se
             # garantiza enviar la señal de FIN (detiene la toma de datos y los motores).
             try:
-                if self.estado == "jugando":
+                if self.estado in ("conteo", "jugando"):
                     self._finalizar_sesion("cancelada")
             finally:
                 pygame.quit()
@@ -494,9 +680,11 @@ class JuegoRehabilitacion:
             )
             return False
 
-        # La línea de tiempo del juego arranca cuando ya hay comunicación
-        # (connect() puede tardar un par de segundos en un puerto real).
-        self.tiempo_inicio_sesion = time.time()
+        # Con la comunicación ya establecida (connect() puede tardar un par de
+        # segundos en un puerto real) empieza el conteo. El microcontrolador ya
+        # transmite, pero el reloj y las muestras de la sesión arrancan al
+        # terminar el conteo.
+        self.tiempo_inicio_conteo = time.time()
         return True
 
     def _mostrar_mensaje(self, lineas, fuente, segundos=0):
@@ -523,15 +711,22 @@ class JuegoRehabilitacion:
     # -- Dibujo -------------------------------------------------------------------------
 
     def _dibujar(self, fuente, fuente_grande):
-        self.pantalla.fill(COLOR_FONDO_ARRIBA)
-        pygame.draw.rect(self.pantalla, COLOR_FONDO_ABAJO, (0, ALTO // 2, ANCHO, ALTO // 2))
+        fondo = self._cuadro("fondo")
+        if fondo is not None:
+            self.pantalla.blit(fondo, (0, 0))
+        else:
+            self.pantalla.fill(COLOR_FONDO_ARRIBA)
+            pygame.draw.rect(self.pantalla, COLOR_FONDO_ABAJO, (0, ALTO // 2, ANCHO, ALTO // 2))
 
-        self._dibujar_zonas()
+        if MOSTRAR_ZONAS:
+            self._dibujar_zonas()
         self._dibujar_burbujas()
-        self.pez.dibujar(self.pantalla)
+        self.pez.dibujar(self.pantalla, self._cuadro("pez", FPS_ANIMACION_PEZ))
         self._dibujar_hud(fuente)
 
-        if self.estado == "terminado":
+        if self.estado == "conteo":
+            self._dibujar_conteo(fuente)
+        elif self.estado == "terminado":
             self._dibujar_pantalla_final(fuente_grande)
 
     def _dibujar_zonas(self):
@@ -544,22 +739,45 @@ class JuegoRehabilitacion:
             y_referencia = self.angulo_a_y(0)
             pygame.draw.line(self.pantalla, COLOR_ZONA_REFERENCIA, (0, y_referencia), (ANCHO, y_referencia), 2)
 
+    def _cuadro(self, nombre, fps=1, desfase=0):
+        """Cuadro actual de una animación (o la imagen fija si solo tiene uno); None si el recurso no existe."""
+        cuadros = self.recursos.get(nombre)
+        if not cuadros:
+            return None
+        return cuadros[(int(time.time() * fps) + desfase) % len(cuadros)]
+
     def _dibujar_burbujas(self):
         elapsed = self._tiempo_transcurrido()
-        for burbuja in self.plan_burbujas:
+        for indice, burbuja in enumerate(self.plan_burbujas):
             x = FISH_X + (burbuja["tiempo"] - elapsed) * VELOCIDAD_SCROLL
             if x < -30 or x > ANCHO + 30:
                 continue  # fuera de pantalla, no se dibuja (ahorra tiempo)
+            self._dibujar_una_burbuja(burbuja, x, indice)
 
-            if burbuja["estado"] == "recolectada":
-                color = COLOR_BURBUJA_RECOLECTADA
-            elif burbuja["tipo"] == "flexion":
-                color = COLOR_BURBUJA_FLEXION
-            else:
-                color = COLOR_BURBUJA_EXTENSION
+    def _dibujar_una_burbuja(self, burbuja, x, indice):
+        centro = (int(x), int(burbuja["y"]))
+        hay_sprite_burbuja = bool(self.recursos.get("burbuja"))
 
-            ancho_borde = 0 if burbuja["estado"] == "recolectada" else 2
-            pygame.draw.circle(self.pantalla, color, (int(x), int(burbuja["y"])), RADIO_BURBUJA, width=ancho_borde)
+        if burbuja["estado"] == "recolectada":
+            cuadros = self.recursos.get("burbuja_recolectada")
+            if cuadros:
+                # Animación al recolectar: se reproduce una sola vez.
+                t0 = burbuja.get("t_recolectada")
+                avance = 1.0 if t0 is None else (time.time() - t0) / DURACION_ANIMACION_RECOLECTADA
+                if avance < 1.0:
+                    cuadro = cuadros[int(avance * len(cuadros))]
+                    self.pantalla.blit(cuadro, cuadro.get_rect(center=centro))
+            elif not hay_sprite_burbuja:
+                pygame.draw.circle(self.pantalla, COLOR_BURBUJA_RECOLECTADA, centro, RADIO_BURBUJA)
+            # Con sprites de burbuja pero sin animación de recolectada, simplemente desaparece.
+            return
+
+        # El desfase por índice evita que todas las burbujas muestren el mismo cuadro a la vez.
+        cuadro = self._cuadro("burbuja", FPS_ANIMACION_BURBUJA, desfase=indice)
+        if cuadro is not None:
+            self.pantalla.blit(cuadro, cuadro.get_rect(center=centro))
+        else:
+            pygame.draw.circle(self.pantalla, COLOR_BURBUJA, centro, RADIO_BURBUJA, width=2)
 
     def _dibujar_hud(self, fuente):
         pct_flex = self._calcular_porcentaje("flexion")
@@ -573,6 +791,19 @@ class JuegoRehabilitacion:
         for i, texto in enumerate(textos):
             superficie = fuente.render(texto, True, COLOR_TEXTO)
             self.pantalla.blit(superficie, (20, 15 + i * 26))
+
+    def _dibujar_conteo(self, fuente):
+        restante = DURACION_CONTEO - (time.time() - self.tiempo_inicio_conteo)
+        numero = str(max(1, math.ceil(restante)))
+        centro = (ANCHO // 2, ALTO // 2 - 30)
+
+        sombra = self.fuente_conteo.render(numero, True, (0, 0, 0))
+        principal = self.fuente_conteo.render(numero, True, COLOR_TEXTO)
+        self.pantalla.blit(sombra, sombra.get_rect(center=(centro[0] + 5, centro[1] + 5)))
+        self.pantalla.blit(principal, principal.get_rect(center=centro))
+
+        mensaje = fuente.render("Prepárate: colócate en la posición de reposo", True, COLOR_TEXTO)
+        self.pantalla.blit(mensaje, mensaje.get_rect(center=(ANCHO // 2, ALTO // 2 + 90)))
 
     def _dibujar_pantalla_final(self, fuente_grande):
         overlay = pygame.Surface((ANCHO, ALTO))
