@@ -57,7 +57,10 @@ dibuja con formas simples, así que se pueden ir agregando de a poco.
 
 Fin de la sesión:
 El juego termina apenas se recolecta o se deja pasar la última burbuja
-generada; no hay tiempo de espera adicional.
+generada; no hay tiempo de espera adicional. Al terminar una sesión completada
+se generan en la carpeta Informes el informe en PDF, el Excel y el JSON con los datos
+en crudo (informe.py) y, si Adafruit IO está configurado, se sube el JSON a Adafruit IO
+en un proceso aparte (almacenamiento_remoto.py).
 
 Se lanza como proceso aparte desde main.py. Ejemplo manual:
 
@@ -73,11 +76,14 @@ import sys
 import math
 import time
 import argparse
+import subprocess
 import threading
 
 import pygame
 
 import db_manager as db
+import informe
+import almacenamiento_remoto as remoto
 import microcontroller_comm as mc
 
 
@@ -106,7 +112,6 @@ DURACION_CONTEO = 3              # segundos de cuenta regresiva antes de empezar
 # de espaciadas en la transición, al mantener la posición y en el retorno.
 DISTANCIA_ENTRE_BURBUJAS = 40    # píxeles entre burbujas consecutivas (más chico = más burbujas)
 PASO_MUESTREO_CAMINO = 0.01      # segundos; resolución con la que se recorre el camino al colocarlas
-RATIO_MINIMO_CICLO_VALIDO = 0.6  # % mínimo de burbujas recolectadas en un ciclo para contar como repetición válida
 
 RADIO_PEZ = 22
 RADIO_BURBUJA = 12
@@ -304,6 +309,8 @@ class JuegoRehabilitacion:
         self.tiempo_inicio_sesion = None
         self.duracion_final = None  # se fija al terminar, para congelar la escena
         self.tiempo_fin_estado = None
+        self.mensaje_informe = ""  # resultado de la generación de los archivos, se muestra al final
+        self.mensaje_remoto = ""   # resultado del envío a Adafruit IO, se muestra al final
 
     # -- Configuración de la ruta y escala de pantalla --------------------------
 
@@ -535,14 +542,17 @@ class JuegoRehabilitacion:
         total = len(ids)
         recolectadas = sum(1 for i in ids if self.plan_burbujas[i]["estado"] == "recolectada")
         ratio = (recolectadas / total) if total > 0 else 0.0
-        valida = ratio >= RATIO_MINIMO_CICLO_VALIDO
+        # La completitud (burbujas recolectadas / burbujas de la repetición) también se guarda: de
+        # ahí sale el nivel de logro por repetición del informe, que además define qué cuenta como
+        # repetición lograda (completitud de 0.60 o más).
+        valida = informe.clasificar_repeticion(ratio)[0] == "Completa"
 
         tipo = ciclo["tipo"]
         self.numero_por_tipo[tipo] += 1
         numero = self.numero_por_tipo[tipo]
         angulo_max = self.angulo_pico_por_ciclo.get(ciclo["indice"], 0.0)
 
-        db.save_repetition(self.sesion_id, numero, tipo, angulo_max, DURACION_ACTIVA)
+        db.save_repetition(self.sesion_id, numero, tipo, angulo_max, DURACION_ACTIVA, ratio)
 
         if valida:
             if tipo == "flexion":
@@ -597,12 +607,58 @@ class JuegoRehabilitacion:
             duracion_segundos=int(self.duracion_final),
             puntuacion_flexion=self._calcular_porcentaje("flexion"),
             puntuacion_extension=self._calcular_porcentaje("extension"),
-            ruta_informe=None,  # TODO: generar el informe formal y poner aquí su ruta local
             estado=estado_final,
         )
 
+        # Los archivos se generan con los datos ya guardados. Solo para sesiones completadas.
+        if estado_final == "completada":
+            self._generar_informe()
+            self._enviar_a_adafruit()
+
         self.estado = "terminado"
         self.tiempo_fin_estado = time.time()
+
+    def _generar_informe(self):
+        """
+        Genera en la carpeta Informes el PDF, el Excel y el JSON de la sesión. Si alguno falla, los demás
+        se generan igual y la sesión ya quedó guardada en la base de datos.
+        """
+        nombres = {"pdf": "PDF", "excel": "Excel", "json": "JSON"}
+        try:
+            rutas, errores = informe.generar_archivos_sesion(self.sesion_id)
+        except Exception as e:
+            rutas, errores = {}, {clave: str(e) for clave in nombres}
+
+        if "pdf" in rutas:
+            db.set_session_report_path(self.sesion_id, rutas["pdf"])
+        for clave, ruta in rutas.items():
+            print(f"[juego] {nombres[clave]} guardado en: {ruta}")
+        for clave, error in errores.items():
+            print(f"[juego] Aviso: no se pudo generar el {nombres[clave]}: {error}")
+
+        if not errores:
+            self.mensaje_informe = "Informe, Excel y JSON guardados en la carpeta Informes"
+        elif rutas:
+            fallaron = ", ".join(nombres[clave] for clave in errores)
+            self.mensaje_informe = f"Informes guardados, pero falló: {fallaron} (revisa la consola)"
+        else:
+            self.mensaje_informe = "No se pudieron generar los archivos del informe (revisa la consola)"
+
+    def _enviar_a_adafruit(self):
+        """
+        Si Adafruit IO está configurado, lanza el envío del JSON de la sesión en un proceso aparte, para no
+        retrasar el cierre del juego (el envío sigue aunque la ventana se cierre). Si no hay conexión, la
+        sesión queda como pendiente y se envía después con: python almacenamiento_remoto.py --pendientes
+        """
+        if not remoto.configuracion_disponible():
+            return  # Adafruit IO es opcional: sin configuración no se hace nada
+        try:
+            ruta_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "almacenamiento_remoto.py")
+            subprocess.Popen([sys.executable, ruta_script, "--sesion", str(self.sesion_id)])
+            self.mensaje_remoto = "Subiendo los datos a Adafruit IO en segundo plano"
+        except Exception as e:
+            self.mensaje_remoto = "No se pudo iniciar el envío a Adafruit IO (revisa la consola)"
+            print(f"[juego] Aviso: no se pudo iniciar el envío a Adafruit IO: {e}")
 
     # -- Bucle principal --------------------------------------------------------------
 
@@ -727,7 +783,7 @@ class JuegoRehabilitacion:
         if self.estado == "conteo":
             self._dibujar_conteo(fuente)
         elif self.estado == "terminado":
-            self._dibujar_pantalla_final(fuente_grande)
+            self._dibujar_pantalla_final(fuente, fuente_grande)
 
     def _dibujar_zonas(self):
         alto_util = ALTO - 2 * MARGEN_VERTICAL
@@ -805,7 +861,7 @@ class JuegoRehabilitacion:
         mensaje = fuente.render("Prepárate: colócate en la posición de reposo", True, COLOR_TEXTO)
         self.pantalla.blit(mensaje, mensaje.get_rect(center=(ANCHO // 2, ALTO // 2 + 90)))
 
-    def _dibujar_pantalla_final(self, fuente_grande):
+    def _dibujar_pantalla_final(self, fuente, fuente_grande):
         overlay = pygame.Surface((ANCHO, ALTO))
         overlay.set_alpha(160)
         overlay.fill((0, 0, 0))
@@ -824,6 +880,13 @@ class JuegoRehabilitacion:
             texto = fuente_grande.render(linea, True, COLOR_TEXTO)
             rect = texto.get_rect(center=(ANCHO // 2, ALTO // 2 - 30 + i * 45))
             self.pantalla.blit(texto, rect)
+
+        y_nota = ALTO // 2 - 30 + len(lineas) * 45 + 25
+        for mensaje in (self.mensaje_informe, self.mensaje_remoto):
+            if mensaje:
+                nota = fuente.render(mensaje, True, COLOR_TEXTO)
+                self.pantalla.blit(nota, nota.get_rect(center=(ANCHO // 2, y_nota)))
+                y_nota += 28
 
 
 # ---------------------------------------------------------------------------
