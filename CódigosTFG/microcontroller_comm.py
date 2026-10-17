@@ -41,7 +41,9 @@ Protocolo asumido (ajustable cuando el firmware esté definido):
            Marca la posición 0 / referencia (ej. rodilla a 90°, planta del
            pie paralela al piso).
 
-        2) Lectura continua (mientras la articulación se mueve, ~10-20 Hz):
+        2) Lectura continua (mientras dura la sesión). Cada lectura se guarda
+           como una muestra para la gráfica del médico y el informe, así que
+           se recomienda enviarla a 20-30 Hz o más:
            {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion"}
            delta_angulo: grados de desplazamiento respecto a la referencia (positivo).
            direccion: "flexion" o "extension".
@@ -230,15 +232,20 @@ class SimulatedConnection:
     se valida y se muestra en consola, pero no afecta la simulación.
     """
 
-    def __init__(self, on_data=None, on_error=None, frecuencia_hz=15, flexion_max=55, extension_max=50):
+    def __init__(self, on_data=None, on_error=None, frecuencia_hz=30, flexion_max=55, extension_max=50,
+                 periodo_segundos=3.5):
         """
+        frecuencia_hz: lecturas por segundo que se simulan.
         flexion_max / extension_max: grados máximos de desplazamiento simulado
         en cada dirección (usa los mismos valores de ROM de la articulación,
         para que la simulación se vea realista en el juego).
+        periodo_segundos: duración de una oscilación completa (independiente
+        de la frecuencia de muestreo).
         """
         self.on_data = on_data
         self.on_error = on_error
         self.frecuencia_hz = frecuencia_hz
+        self.periodo_segundos = periodo_segundos
         self.flexion_max = flexion_max
         self.extension_max = extension_max
         self._read_thread = None
@@ -276,11 +283,11 @@ class SimulatedConnection:
 
     def _simulate_loop(self):
         import math
-        t = 0.0
+        inicio = time.time()
         paso = 1.0 / self.frecuencia_hz
         while self._running:
             # Oscila suavemente entre -extension_max y +flexion_max, pasando por 0 (referencia).
-            fase = math.sin(t)
+            fase = math.sin(2 * math.pi * (time.time() - inicio) / self.periodo_segundos)
             if fase >= 0:
                 delta = fase * self.flexion_max
                 direccion = "flexion"
@@ -293,7 +300,6 @@ class SimulatedConnection:
                 self.on_data(dato)
             else:
                 print(f"[microcontroller_comm] (SIMULACIÓN) Dato: {dato}")
-            t += 0.12
             time.sleep(paso)
 
 
