@@ -43,6 +43,7 @@ try:
     matplotlib.use("TkAgg")
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from graficos import construir_figura_movimiento  # gráfica compartida con el informe
     MATPLOTLIB_DISPONIBLE = True
 except ImportError:
     MATPLOTLIB_DISPONIBLE = False
@@ -297,7 +298,19 @@ class RegisterScreen(ttk.Frame):
         ttk.Label(card, text="Completa tus datos para registrarte", style="Subtitle.TLabel").pack(pady=(0, 25))
 
         self.entries = {}
-        campos = ["Nombre completo", "Correo", "Usuario", "Contraseña", "Confirmar contraseña"]
+
+        # Nombre(s) y apellidos por separado (el informe usa "Apellidos Nombre"), lado a lado.
+        fila_nombre = ttk.Frame(card, style="Card.TFrame")
+        fila_nombre.pack(fill="x")
+        for columna, campo in enumerate(("Nombre(s)", "Apellidos")):
+            celda = ttk.Frame(fila_nombre, style="Card.TFrame")
+            celda.grid(row=0, column=columna, sticky="w", padx=(0, 10) if columna == 0 else 0)
+            ttk.Label(celda, text=campo, style="Card.TLabel").pack(anchor="w")
+            entry = ttk.Entry(celda, width=16, style="App.TEntry", font=controller.font(13))
+            entry.pack(pady=(4, 14), ipady=4)
+            self.entries[campo] = entry
+
+        campos = ["Correo", "Usuario", "Contraseña", "Confirmar contraseña"]
 
         for campo in campos:
             ttk.Label(card, text=campo, style="Card.TLabel").pack(anchor="w")
@@ -322,14 +335,15 @@ class RegisterScreen(ttk.Frame):
         ttk.Button(bottom, text="Inicia sesión", style="Link.TButton", command=controller.go_to_login).pack(side="left")
 
     def _register(self):
-        nombre = self.entries["Nombre completo"].get().strip()
+        nombre = self.entries["Nombre(s)"].get().strip()
+        apellidos = self.entries["Apellidos"].get().strip()
         correo = self.entries["Correo"].get().strip()
         username = self.entries["Usuario"].get().strip()
         password = self.entries["Contraseña"].get()
         password_confirm = self.entries["Confirmar contraseña"].get()
         tipo_usuario = self.tipo_usuario_var.get()
 
-        if not all([nombre, username, password, password_confirm]):
+        if not all([nombre, apellidos, username, password, password_confirm]):
             messagebox.showwarning("Datos incompletos", "Completa todos los campos obligatorios.")
             return
 
@@ -337,7 +351,7 @@ class RegisterScreen(ttk.Frame):
             messagebox.showerror("Error", "Las contraseñas no coinciden.")
             return
 
-        ok, result = db.add_user(username, password, tipo_usuario, nombre, correo)
+        ok, result = db.add_user(username, password, tipo_usuario, nombre, apellidos, correo)
         if not ok:
             messagebox.showerror("Error al registrar", result)
             return
@@ -619,6 +633,7 @@ class MedicoHomeScreen(ttk.Frame):
 
         resumen = db.get_session_summary(sesion_id)
         repeticiones = db.get_session_repetitions(sesion_id)
+        muestras = db.get_session_samples(sesion_id)
 
         info_frame = ttk.Frame(self.detail_content, style="Card.TFrame")
         info_frame.pack(fill="x", pady=(0, 10))
@@ -642,15 +657,23 @@ class MedicoHomeScreen(ttk.Frame):
                 command=lambda: self._abrir_archivo(resumen["ruta_informe"])
             ).pack(anchor="w", pady=(6, 0))
 
-        if not repeticiones:
+        if resumen["estado"] == "completada":
+            ttk.Label(info_frame, text=self._texto_estado_remoto(resumen), style="Card.TLabel",
+                      wraplength=760, justify="left").pack(anchor="w", pady=(6, 0))
+
+        if not muestras and not repeticiones:
             ttk.Label(
-                self.detail_content, text="Esta sesión todavía no tiene repeticiones registradas.",
+                self.detail_content, text="Esta sesión todavía no tiene datos registrados.",
                 style="Subtitle.TLabel"
             ).pack(anchor="w", pady=(10, 0))
             return
 
         if MATPLOTLIB_DISPONIBLE:
-            self._draw_chart(repeticiones)
+            if muestras:
+                self._draw_chart_movimiento(muestras)
+            else:
+                # Sesiones grabadas antes de guardar muestras: solo hay datos por repetición.
+                self._draw_chart_repeticiones(repeticiones)
         else:
             ttk.Label(
                 self.detail_content,
@@ -658,9 +681,29 @@ class MedicoHomeScreen(ttk.Frame):
                 style="Subtitle.TLabel"
             ).pack(anchor="w", pady=(10, 0))
 
-    def _draw_chart(self, repeticiones):
+    @staticmethod
+    def _texto_estado_remoto(resumen):
+        """Línea con el estado del envío de la sesión a Adafruit IO (almacenamiento remoto)."""
+        estado = resumen.get("remoto_estado")
+        fecha = (resumen.get("remoto_fecha") or "").replace("T", " ")
+        if estado == "enviado":
+            return f"Adafruit IO: enviada ({fecha})"
+        if estado == "error":
+            detalle = (resumen.get("remoto_detalle") or "")[:90]
+            return (f"Adafruit IO: error al enviar. {detalle} Se puede reintentar con: "
+                    "python almacenamiento_remoto.py --pendientes")
+        return "Adafruit IO: sin enviar"
+
+    def _draw_chart_movimiento(self, muestras):
+        """Gráfica del movimiento real (flexión y extensión juntas) a lo largo de la sesión."""
+        fig = construir_figura_movimiento(muestras)
+        canvas = FigureCanvasTkAgg(fig, master=self.detail_content)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+
+    def _draw_chart_repeticiones(self, repeticiones):
         """
-        Gráfico de ángulo máx. por repetición dentro de la sesión.
+        Respaldo para sesiones sin muestras: ángulo máx. por repetición.
         Flexión y extensión se grafican como series independientes, cada una
         con su propia numeración de repetición (una sesión puede tener solo
         una de las dos, o ambas con cantidades distintas).
