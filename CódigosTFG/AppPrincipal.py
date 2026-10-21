@@ -29,12 +29,14 @@ Diseño visual:
 import os
 import sys
 import subprocess
+import webbrowser
 
 import tkinter as tk
 from tkinter import ttk, messagebox, font as tkfont
 
 import db_manager as db
 import microcontroller_comm as mc
+import almacenamiento_remoto as remoto
 
 # matplotlib es opcional: si no está instalado, el panel médico funciona
 # igual, solo que sin el gráfico de progreso (se avisa con un mensaje).
@@ -410,14 +412,6 @@ class RehabConfigScreen(ttk.Frame):
             width=31, style="App.TSpinbox", font=controller.font(13)
         ).pack(pady=(4, 30), ipady=4)
 
-        ttk.Label(card, text="Puerto del microcontrolador", style="Card.TLabel").pack(anchor="w")
-        self.puerto_entry = ttk.Entry(card, width=34, style="App.TEntry", font=controller.font(13))
-        self.puerto_entry.pack(pady=(4, 2), ipady=4)
-        ttk.Label(
-            card, text="Déjalo vacío para usar modo simulación (sin hardware).",
-            style="Subtitle.TLabel"
-        ).pack(anchor="w", pady=(0, 20))
-
         ttk.Button(
             card, text="Iniciar sesión de rehabilitación",
             style="Accent.TButton", command=self._iniciar_sesion
@@ -448,7 +442,7 @@ class RehabConfigScreen(ttk.Frame):
             )
             return
 
-        puerto = self.puerto_entry.get().strip()
+        puerto = mc.PUERTO_SERIAL  # se configura en el código (microcontroller_comm.py), no en la interfaz
         user_id = self.controller.current_user["id"]
 
         # Se crea la sesión (estado "en_progreso") ANTES de lanzar el juego.
@@ -651,11 +645,21 @@ class MedicoHomeScreen(ttk.Frame):
         )
         ttk.Label(info_frame, text=info_texto, style="Card.TLabel").pack(anchor="w")
 
+        ruta_excel = self._ruta_excel(resumen)
+        url_adafruit = self._url_adafruit(resumen)
+        enlaces = []
         if resumen.get("ruta_informe"):
-            ttk.Button(
-                info_frame, text="Abrir informe guardado", style="Link.TButton",
-                command=lambda: self._abrir_archivo(resumen["ruta_informe"])
-            ).pack(anchor="w", pady=(6, 0))
+            enlaces.append(("Abrir informe (PDF)", lambda: self._abrir_archivo(resumen["ruta_informe"])))
+        if ruta_excel:
+            enlaces.append(("Abrir datos en Excel", lambda: self._abrir_archivo(ruta_excel)))
+        if url_adafruit:
+            enlaces.append(("Abrir registro en Adafruit IO", lambda: webbrowser.open(url_adafruit)))
+        if enlaces:
+            fila_enlaces = ttk.Frame(info_frame, style="Card.TFrame")
+            fila_enlaces.pack(anchor="w", pady=(6, 0))
+            for texto, accion in enlaces:
+                ttk.Button(fila_enlaces, text=texto, style="Link.TButton", command=accion).pack(
+                    side="left", padx=(0, 18))
 
         if resumen["estado"] == "completada":
             ttk.Label(info_frame, text=self._texto_estado_remoto(resumen), style="Card.TLabel",
@@ -682,12 +686,34 @@ class MedicoHomeScreen(ttk.Frame):
             ).pack(anchor="w", pady=(10, 0))
 
     @staticmethod
+    def _ruta_excel(resumen):
+        """Ruta del Excel de la sesión: la registrada o, en sesiones anteriores a registrarla, el .xlsx junto al PDF."""
+        if resumen.get("ruta_excel"):
+            return resumen["ruta_excel"]
+        pdf = resumen.get("ruta_informe")
+        if pdf:
+            candidata = os.path.splitext(pdf)[0] + ".xlsx"
+            if os.path.exists(candidata):
+                return candidata
+        return None
+
+    @staticmethod
+    def _url_adafruit(resumen):
+        """Enlace a la página del feed de Adafruit IO, si está configurado y ya se intentó enviar la sesión."""
+        if not resumen.get("remoto_estado"):
+            return None
+        try:
+            return remoto.url_feed()
+        except remoto.ErrorAlmacenamiento:
+            return None
+
+    @staticmethod
     def _texto_estado_remoto(resumen):
         """Línea con el estado del envío de la sesión a Adafruit IO (almacenamiento remoto)."""
         estado = resumen.get("remoto_estado")
         fecha = (resumen.get("remoto_fecha") or "").replace("T", " ")
         if estado == "enviado":
-            return f"Adafruit IO: enviada ({fecha})"
+            return f"Adafruit IO: enviada ({fecha}). En el feed, sus registros empiezan con S{resumen['id']}|"
         if estado == "error":
             detalle = (resumen.get("remoto_detalle") or "")[:90]
             return (f"Adafruit IO: error al enviar. {detalle} Se puede reintentar con: "
