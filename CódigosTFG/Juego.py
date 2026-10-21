@@ -68,7 +68,7 @@ Se lanza como proceso aparte desde main.py. Ejemplo manual:
         --modo-resistencia Medio --flexiones-objetivo 5 \\
         --extensiones-objetivo 5 --puerto ""
 
-(--puerto vacío = modo simulación, sin hardware real)
+(Sin --puerto se usa microcontroller_comm.PUERTO_SERIAL; vacío = modo simulación, sin hardware real)
 """
 
 import os
@@ -142,7 +142,7 @@ FPS_ANIMACION_BURBUJA = 6
 DURACION_ANIMACION_RECOLECTADA = 0.4  # segundos que dura la animación al recolectar una burbuja
 
 # Líneas de referencia de las 5 zonas. Conviene apagarlas (False) si el fondo ya tiene arte.
-MOSTRAR_ZONAS = True
+MOSTRAR_ZONAS = False
 
 # Rango angular (ROM) de referencia por articulación, en grados respecto a
 # la posición 0.
@@ -263,6 +263,7 @@ class JuegoRehabilitacion:
         self.articulacion = articulacion
         self.modo_resistencia = modo_resistencia
         self.nivel_resistencia = mc.NIVELES_RESISTENCIA[modo_resistencia]  # código 0-3 para el microcontrolador
+        self.codigo_articulacion = mc.CODIGOS_ARTICULACION[articulacion]   # indica qué sensores (Wire) leer
         self.flexiones_objetivo = flexiones_objetivo
         self.extensiones_objetivo = extensiones_objetivo
 
@@ -281,7 +282,8 @@ class JuegoRehabilitacion:
         self._lock = threading.Lock()
         self.angulo_actual = 0.0
 
-        # Todas las lecturas recibidas durante la sesión: (tiempo_s, angulo, angulo_objetivo).
+        # Todas las lecturas recibidas durante la sesión:
+        # (tiempo_s, angulo, angulo_objetivo, n.º de repetición, ejercicio, angulo inversión-eversión).
         # Se guardan en la base de datos en bloque, al terminar.
         self.muestras = []
 
@@ -292,6 +294,7 @@ class JuegoRehabilitacion:
         self.extensiones_completadas = 0
         self.numero_por_tipo = {"flexion": 0, "extension": 0}
 
+        self.simulacion = not puerto  # sin puerto configurado se simula el microcontrolador
         if puerto:
             self.conexion = mc.MicrocontrollerConnection(port=puerto, on_data=self._on_dato_recibido)
         else:
@@ -416,21 +419,27 @@ class JuegoRehabilitacion:
     # -- Recepción de datos del microcontrolador (hilo aparte) --------------------
 
     def _on_dato_recibido(self, dato):
-        if not isinstance(dato, dict):
+        lectura = mc.interpretar_lectura(dato)
+        if lectura is None:
             return
-        if dato.get("tipo") == "lectura":
-            delta = abs(dato.get("delta_angulo", 0.0))
-            direccion = dato.get("direccion")
-            signo = 1 if direccion == "flexion" else -1
-            angulo = signo * delta
-            with self._lock:
-                self.angulo_actual = angulo
-                # Cada lectura recibida es una muestra para la gráfica y el informe
-                # (solo mientras la sesión está en curso).
-                if (self.estado == "jugando" and self.duracion_final is None
-                        and self.tiempo_inicio_sesion is not None):
-                    t = time.time() - self.tiempo_inicio_sesion
-                    self.muestras.append((round(t, 3), angulo, self._angulo_objetivo_en(t)))
+        # angulo: el del ejercicio guiado (rodilla, o plantiflexión-dorsiflexión del tobillo): mueve al pez.
+        # angulo_inv_ev: solo el tobillo (Wire3). Es una medición de seguimiento: se guarda, pero no se usa
+        # para jugar, no tiene camino objetivo y no entra en el nivel de logro.
+        angulo, angulo_inv_ev = lectura
+        with self._lock:
+            self.angulo_actual = angulo
+            # Cada lectura recibida es una muestra para la gráfica y el informe
+            # (solo mientras la sesión está en curso).
+            if (self.estado == "jugando" and self.duracion_final is None
+                    and self.tiempo_inicio_sesion is not None):
+                t = time.time() - self.tiempo_inicio_sesion
+                ciclo = self._ciclo_de_muestra(t)
+                self.muestras.append((
+                    round(t, 3), angulo, self._angulo_en_ciclo(ciclo, t),
+                    ciclo["indice"] + 1 if ciclo else None,  # n.º de repetición de la muestra
+                    ciclo["tipo"] if ciclo else None,        # su ejercicio: flexion / extension
+                    angulo_inv_ev,                           # inversión-eversión (solo tobillo)
+                ))
 
     def _leer_angulo_actual(self):
         with self._lock:
@@ -507,6 +516,17 @@ class JuegoRehabilitacion:
                 return ciclo
         return None
 
+    def _ciclo_de_muestra(self, t):
+        """
+        Ciclo (repetición) al que pertenece una muestra tomada en el instante t. Las últimas muestras, que
+        llegan unas décimas de segundo después de que termina el último ciclo (mientras se resuelve la
+        última burbuja), se cuentan en la última repetición.
+        """
+        ciclo = self._ciclo_activo_en(t)
+        if ciclo is None and self.ciclos and t >= self.ciclos[-1]["fin"]:
+            return self.ciclos[-1]
+        return ciclo
+
     @staticmethod
     def _angulo_guia(angulo_objetivo, offset):
         """
@@ -528,13 +548,16 @@ class JuegoRehabilitacion:
             return angulo_objetivo * (1 - offset / DURACION_RETORNO)
         return 0.0
 
-    def _angulo_objetivo_en(self, t):
-        """Ángulo que indica el camino guiado en el instante t de la sesión (0 fuera de los ciclos)."""
-        ciclo = self._ciclo_activo_en(t)
+    def _angulo_en_ciclo(self, ciclo, t):
+        """Ángulo que indica el camino guiado en el instante t dentro del ciclo dado (0 si no hay ciclo)."""
         if ciclo is None:
             return 0.0
         objetivo = self.flexion_max if ciclo["tipo"] == "flexion" else -self.extension_max
         return self._angulo_guia(objetivo, t - ciclo["inicio"])
+
+    def _angulo_objetivo_en(self, t):
+        """Ángulo que indica el camino guiado en el instante t de la sesión (0 fuera de los ciclos)."""
+        return self._angulo_en_ciclo(self._ciclo_activo_en(t), t)
 
     def _evaluar_ciclo(self, ciclo):
         ciclo["evaluado"] = True
@@ -629,8 +652,6 @@ class JuegoRehabilitacion:
         except Exception as e:
             rutas, errores = {}, {clave: str(e) for clave in nombres}
 
-        if "pdf" in rutas:
-            db.set_session_report_path(self.sesion_id, rutas["pdf"])
         for clave, ruta in rutas.items():
             print(f"[juego] {nombres[clave]} guardado en: {ruta}")
         for clave, error in errores.items():
@@ -721,7 +742,7 @@ class JuegoRehabilitacion:
         self._mostrar_mensaje("Conectando con el microcontrolador...", fuente)
         try:
             self.conexion.connect()
-            self.conexion.send_start_signal(self.nivel_resistencia)
+            self.conexion.send_start_signal(self.nivel_resistencia, self.codigo_articulacion)
             self.conexion.start_listening()
         except Exception as e:
             print(f"[juego] No se pudo iniciar la comunicación: {e}")
@@ -848,6 +869,10 @@ class JuegoRehabilitacion:
             superficie = fuente.render(texto, True, COLOR_TEXTO)
             self.pantalla.blit(superficie, (20, 15 + i * 26))
 
+        if self.simulacion:
+            aviso = fuente.render("MODO SIMULACIÓN (sin microcontrolador)", True, (255, 214, 102))
+            self.pantalla.blit(aviso, (20, ALTO - 34))
+
     def _dibujar_conteo(self, fuente):
         restante = DURACION_CONTEO - (time.time() - self.tiempo_inicio_conteo)
         numero = str(max(1, math.ceil(restante)))
@@ -901,7 +926,8 @@ def main():
     parser.add_argument("--modo-resistencia", required=True, choices=list(mc.NIVELES_RESISTENCIA))
     parser.add_argument("--flexiones-objetivo", type=int, required=True)
     parser.add_argument("--extensiones-objetivo", type=int, required=True)
-    parser.add_argument("--puerto", default="", help="Puerto serial. Vacío = modo simulación.")
+    parser.add_argument("--puerto", default=mc.PUERTO_SERIAL,
+                        help="Puerto serial. Por defecto el de microcontroller_comm.PUERTO_SERIAL; vacío = simulación.")
     args = parser.parse_args()
 
     juego = JuegoRehabilitacion(
