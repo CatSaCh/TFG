@@ -29,10 +29,15 @@ Protocolo asumido (ajustable cuando el firmware esté definido):
 
     Comandos PC -> microcontrolador (una línea de texto terminada en salto de línea):
 
-        START:<n>    Inicia la toma de datos y el control de torque.
-                     n = nivel de resistencia: 0 sin resistencia, 1 bajo,
-                     2 medio, 3 alto (ver NIVELES_RESISTENCIA).
-        STOP         Detiene la toma de datos y los motores.
+        START:<n>:<a>  Inicia la toma de datos y el control de torque.
+                       n = nivel de resistencia: 0 sin resistencia, 1 bajo,
+                       2 medio, 3 alto (ver NIVELES_RESISTENCIA).
+                       a = articulación que se entrena (ver CODIGOS_ARTICULACION); define
+                       qué sensores I2C se leen y se envían:
+                         0 rodilla: Wire1 (un ángulo: flexión-extensión).
+                         1 tobillo: Wire2 (plantiflexión-dorsiflexión, el ángulo que guía el
+                                    juego) y Wire3 (inversión-eversión, solo seguimiento).
+        STOP           Detiene la toma de datos y los motores.
 
     Datos microcontrolador -> PC (una línea JSON por mensaje):
 
@@ -44,9 +49,19 @@ Protocolo asumido (ajustable cuando el firmware esté definido):
         2) Lectura continua (mientras dura la sesión). Cada lectura se guarda
            como una muestra para la gráfica del médico y el informe, así que
            se recomienda enviarla a 20-30 Hz o más:
-           {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion"}
-           delta_angulo: grados de desplazamiento respecto a la referencia (positivo).
-           direccion: "flexion" o "extension".
+           Rodilla (Wire1):
+             {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion"}
+           Tobillo (Wire2 y Wire3 en el mismo mensaje):
+             {"tipo": "lectura", "delta_angulo": 23.5, "direccion": "flexion",
+              "delta_angulo_2": 3.1, "direccion_2": "inversion"}
+
+           delta_angulo / direccion: ángulo principal, el del ejercicio guiado: grados de
+             desplazamiento respecto a la referencia (positivo) y "flexion" o "extension".
+             En el tobillo es la plantiflexión-dorsiflexión (Wire2): "flexion" = dorsiflexión y
+             "extension" = plantiflexión.
+           delta_angulo_2 / direccion_2: SOLO el tobillo (Wire3), inversión-eversión: grados
+             (positivo) y "inversion" o "eversion". Es una medición de seguimiento: no guía el
+             juego y no tiene trayectoria objetivo ni nivel de logro.
 
     El juego es quien decide cuándo una repetición terminó, no el microcontrolador.
 """
@@ -63,6 +78,14 @@ except ImportError:
     PYSERIAL_DISPONIBLE = False
 
 
+# Puerto serial del microcontrolador. Se configura AQUÍ, en el código, y no en la interfaz:
+# la interfaz y el juego leen este valor.
+#   - Vacío ("")  -> modo simulación, sin hardware real (el juego muestra "MODO SIMULACIÓN").
+#   - Con el puerto -> microcontrolador real. Ejemplos: "COM3" (Windows), "/dev/ttyUSB0" (Linux),
+#                      "/dev/cu.usbserial-0001" (macOS).
+# Para ver qué puertos hay disponibles en esta computadora, ejecuta: python microcontroller_comm.py
+PUERTO_SERIAL = "COM4"
+
 # Niveles de resistencia seleccionables en la interfaz y su código numérico,
 # que es el que recibe el microcontrolador para el lazo de control de torque.
 NIVELES_RESISTENCIA = {
@@ -72,9 +95,18 @@ NIVELES_RESISTENCIA = {
     "Alto": 3,
 }
 
+# Articulaciones seleccionables en la interfaz y su código numérico, que recibe el microcontrolador en
+# la señal de inicio para saber qué sensores I2C leer y enviar:
+#   Rodilla -> Wire1 (un ángulo: flexión-extensión).
+#   Tobillo -> Wire2 (plantiflexión-dorsiflexión, guía el juego) y Wire3 (inversión-eversión, solo seguimiento).
+CODIGOS_ARTICULACION = {
+    "Rodilla": 0,
+    "Tobillo": 1,
+}
+
 # Comandos enviados al microcontrolador. Ajusta estos formatos para que
 # coincidan con lo que el firmware espera recibir.
-COMANDO_INICIO = "START:{nivel}\n"
+COMANDO_INICIO = "START:{nivel}:{articulacion}\n"
 COMANDO_FIN = "STOP\n"
 
 
@@ -85,6 +117,38 @@ def validar_nivel_resistencia(nivel):
             f"Nivel de resistencia inválido: {nivel!r}. Debe ser un entero entre 0 y 3."
         )
     return nivel
+
+
+def validar_codigo_articulacion(codigo):
+    """Devuelve el código de articulación como entero si es válido (ver CODIGOS_ARTICULACION); si no, lanza ValueError."""
+    if isinstance(codigo, bool) or not isinstance(codigo, int) or codigo not in CODIGOS_ARTICULACION.values():
+        raise ValueError(
+            f"Código de articulación inválido: {codigo!r}. Debe ser uno de {sorted(CODIGOS_ARTICULACION.values())}."
+        )
+    return codigo
+
+
+def interpretar_lectura(dato):
+    """
+    Convierte una lectura del microcontrolador en (angulo, angulo_2), ambos con signo:
+      angulo:   ángulo principal, el del ejercicio guiado: + flexión, - extensión. En el tobillo es la
+                plantiflexión-dorsiflexión (flexión = dorsiflexión).
+      angulo_2: ángulo de seguimiento del tobillo (Wire3): + inversión, - eversión. None si la lectura
+                no lo trae (siempre es None en la rodilla).
+    Devuelve None si el dato no es una lectura válida.
+    """
+    if not isinstance(dato, dict) or dato.get("tipo") != "lectura":
+        return None
+    try:
+        delta = abs(float(dato.get("delta_angulo", 0.0)))
+        angulo = delta if dato.get("direccion") == "flexion" else -delta
+        angulo_2 = None
+        if "delta_angulo_2" in dato and dato.get("direccion_2") in ("inversion", "eversion"):
+            delta_2 = abs(float(dato["delta_angulo_2"]))
+            angulo_2 = delta_2 if dato["direccion_2"] == "inversion" else -delta_2
+    except (TypeError, ValueError):
+        return None
+    return angulo, angulo_2
 
 
 def listar_puertos_disponibles():
@@ -152,15 +216,16 @@ class MicrocontrollerConnection:
 
     # -- Señales de inicio / fin --------------------------------------------
 
-    def send_start_signal(self, nivel_resistencia):
+    def send_start_signal(self, nivel_resistencia, articulacion):
         """
-        Le indica al microcontrolador que comience a medir el ángulo y a
-        controlar el torque de los motores con el nivel de resistencia dado
-        (entero de 0 a 3, ver NIVELES_RESISTENCIA).
+        Le indica al microcontrolador que comience a medir y a controlar el torque de los motores con el
+        nivel de resistencia dado (entero de 0 a 3, ver NIVELES_RESISTENCIA) y que lea los sensores de la
+        articulación que se entrena (código de CODIGOS_ARTICULACION: rodilla o tobillo).
         """
         nivel = validar_nivel_resistencia(nivel_resistencia)
-        self._write(COMANDO_INICIO.format(nivel=nivel))
-        print(f"[microcontroller_comm] Señal de INICIO enviada (resistencia {nivel}).")
+        codigo = validar_codigo_articulacion(articulacion)
+        self._write(COMANDO_INICIO.format(nivel=nivel, articulacion=codigo))
+        print(f"[microcontroller_comm] Señal de INICIO enviada (resistencia {nivel}, articulación {codigo}).")
 
     def send_stop_signal(self):
         """Le indica al microcontrolador que detenga la toma de datos y los motores."""
@@ -233,7 +298,8 @@ class SimulatedConnection:
     """
 
     def __init__(self, on_data=None, on_error=None, frecuencia_hz=30, flexion_max=55, extension_max=50,
-                 periodo_segundos=3.5):
+                 periodo_segundos=3.5,
+                 inversion_max=15, eversion_max=10):
         """
         frecuencia_hz: lecturas por segundo que se simulan.
         flexion_max / extension_max: grados máximos de desplazamiento simulado
@@ -248,6 +314,9 @@ class SimulatedConnection:
         self.periodo_segundos = periodo_segundos
         self.flexion_max = flexion_max
         self.extension_max = extension_max
+        self.inversion_max = inversion_max   # ángulo de seguimiento del tobillo (Wire3), solo se simula
+        self.eversion_max = eversion_max     # si el inicio declaró el tobillo
+        self._articulacion = None            # se fija al recibir la señal de inicio, como en el firmware
         self._read_thread = None
         self._running = False
 
@@ -258,9 +327,11 @@ class SimulatedConnection:
         self.stop_listening()
         print("[microcontroller_comm] (SIMULACIÓN) Conexión simulada cerrada.")
 
-    def send_start_signal(self, nivel_resistencia):
+    def send_start_signal(self, nivel_resistencia, articulacion):
         nivel = validar_nivel_resistencia(nivel_resistencia)
-        print(f"[microcontroller_comm] (SIMULACIÓN) Señal de INICIO enviada (resistencia {nivel}).")
+        self._articulacion = validar_codigo_articulacion(articulacion)
+        print(f"[microcontroller_comm] (SIMULACIÓN) Señal de INICIO enviada "
+              f"(resistencia {nivel}, articulación {self._articulacion}).")
         # Como el firmware real, tras recibir START responde con la calibración.
         if self.on_data:
             self.on_data({"tipo": "calibracion"})
@@ -296,6 +367,13 @@ class SimulatedConnection:
                 direccion = "extension"
 
             dato = {"tipo": "lectura", "delta_angulo": round(delta, 1), "direccion": direccion}
+            if self._articulacion == CODIGOS_ARTICULACION["Tobillo"]:
+                # Wire3: inversión-eversión, más lenta que el movimiento principal y de menor amplitud.
+                fase_2 = math.sin(2 * math.pi * (time.time() - inicio) / 5.3 + 1.0)
+                if fase_2 >= 0:
+                    dato["delta_angulo_2"], dato["direccion_2"] = round(fase_2 * self.inversion_max, 1), "inversion"
+                else:
+                    dato["delta_angulo_2"], dato["direccion_2"] = round(-fase_2 * self.eversion_max, 1), "eversion"
             if self.on_data:
                 self.on_data(dato)
             else:
@@ -315,15 +393,17 @@ if __name__ == "__main__":
 
     print("Niveles de resistencia:", ", ".join(f"{v}={k}" for k, v in NIVELES_RESISTENCIA.items()))
     nivel = int(input("Nivel de resistencia a enviar [0-3]: ").strip() or "0")
+    print("Articulaciones:", ", ".join(f"{v}={k}" for k, v in CODIGOS_ARTICULACION.items()))
+    articulacion = int(input("Articulación a entrenar [0=Rodilla, 1=Tobillo]: ").strip() or "0")
 
     if usar_simulacion:
         conexion = SimulatedConnection()
     else:
-        puerto = input("Ingresa el puerto serial (ej. COM3 o /dev/ttyUSB0): ").strip()
+        puerto = input(f"Ingresa el puerto serial (ej. COM3 o /dev/ttyUSB0) [Enter = PUERTO_SERIAL: {PUERTO_SERIAL!r}]: ").strip() or PUERTO_SERIAL
         conexion = MicrocontrollerConnection(port=puerto)
 
     conexion.connect()
-    conexion.send_start_signal(nivel)
+    conexion.send_start_signal(nivel, articulacion)
     conexion.start_listening()
 
     try:
