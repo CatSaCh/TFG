@@ -71,6 +71,10 @@ def _migrar_esquema(cursor):
     _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "remoto_estado", "TEXT")
     _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "remoto_detalle", "TEXT")
     _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "remoto_fecha", "TEXT")
+    _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "ruta_excel", "TEXT")
+    _agregar_columna_si_falta(cursor, "muestras_sesion", "repeticion", "INTEGER")
+    _agregar_columna_si_falta(cursor, "muestras_sesion", "tipo_movimiento", "TEXT")
+    _agregar_columna_si_falta(cursor, "muestras_sesion", "angulo_inv_ev", "REAL")
 
 
 def init_db():
@@ -111,7 +115,8 @@ def init_db():
             puntuacion_flexion REAL,    -- % de burbujas de flexión recolectadas (0-100)
             puntuacion_extension REAL,  -- % de burbujas de extensión recolectadas (0-100)
             duracion_segundos INTEGER,
-            ruta_informe TEXT,        -- ruta local del informe formal generado
+            ruta_informe TEXT,        -- ruta local del informe formal generado (PDF)
+            ruta_excel TEXT,          -- ruta local del Excel con los datos en crudo
             ruta_datos_crudos TEXT,   -- ruta opcional al archivo con la curva completa de movimiento
             remoto_estado TEXT,       -- envío a Adafruit IO: NULL (sin enviar), 'enviado' o 'error'
             remoto_detalle TEXT,      -- detalle del último envío (o del error)
@@ -151,6 +156,9 @@ def init_db():
             tiempo_segundos REAL NOT NULL,   -- segundos desde el inicio de la sesión
             angulo REAL NOT NULL,            -- con signo respecto a la referencia: + flexión, - extensión
             angulo_objetivo REAL,            -- ángulo que indicaba el camino guiado en ese instante
+            repeticion INTEGER,              -- n.º de repetición (1, 2, 3...) a la que pertenece la muestra
+            tipo_movimiento TEXT,            -- ejercicio de esa repetición: 'flexion' o 'extension'
+            angulo_inv_ev REAL,              -- solo tobillo (Wire3): inversión-eversión, + inversión / - eversión (seguimiento)
             FOREIGN KEY (sesion_id) REFERENCES sesiones_rehabilitacion (id)
         )
     """)
@@ -336,21 +344,32 @@ def save_samples(sesion_id, muestras):
     Guarda EN BLOQUE las lecturas de ángulo recibidas durante la sesión (una
     sola transacción, mucho más rápido que insertar una por una).
 
-    muestras: lista de tuplas (tiempo_segundos, angulo, angulo_objetivo)
+    muestras: lista de tuplas
+        (tiempo_segundos, angulo, angulo_objetivo, repeticion, tipo_movimiento, angulo_inv_ev)
         tiempo_segundos: segundos desde el inicio de la sesión.
-        angulo: ángulo real con signo respecto a la referencia (+ flexión, - extensión).
+        angulo: ángulo del ejercicio guiado, con signo respecto a la referencia (+ flexión, - extensión;
+                en el tobillo es la plantiflexión-dorsiflexión).
         angulo_objetivo: ángulo que indicaba el camino guiado en ese instante (o None).
+        repeticion: n.º de repetición (1, 2, 3...) a la que pertenece la muestra (o None).
+        tipo_movimiento: 'flexion' o 'extension', el ejercicio de esa repetición (o None).
+        angulo_inv_ev: solo en el tobillo (Wire3), inversión-eversión con signo (+ inversión, - eversión);
+                es una medición de seguimiento, sin camino objetivo. None en la rodilla.
+    Las tuplas más cortas (formatos anteriores, de 3 o 5 valores) también se aceptan.
     Devuelve la cantidad de muestras guardadas.
     """
-    filas = [(sesion_id, t, angulo, objetivo) for (t, angulo, objetivo) in muestras]
+    filas = []
+    for muestra in muestras:
+        t, angulo, objetivo, repeticion, tipo, inv_ev = (tuple(muestra) + (None, None, None))[:6]
+        filas.append((sesion_id, t, angulo, objetivo, repeticion, tipo, inv_ev))
     if not filas:
         return 0
 
     conn = get_connection()
     cursor = conn.cursor()
     cursor.executemany("""
-        INSERT INTO muestras_sesion (sesion_id, tiempo_segundos, angulo, angulo_objetivo)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO muestras_sesion
+            (sesion_id, tiempo_segundos, angulo, angulo_objetivo, repeticion, tipo_movimiento, angulo_inv_ev)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
     """, filas)
     conn.commit()
     conn.close()
@@ -426,6 +445,16 @@ def set_remote_status(sesion_id, estado, detalle=""):
     conn.close()
 
 
+def get_sessions_sent_remote():
+    """Ids de las sesiones que la base de datos marca como enviadas a Adafruit IO, en orden."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM sesiones_rehabilitacion WHERE remoto_estado = 'enviado' ORDER BY id ASC")
+    ids = [fila["id"] for fila in cursor.fetchall()]
+    conn.close()
+    return ids
+
+
 def get_sessions_pending_remote():
     """Ids de las sesiones completadas que aún no se enviaron a Adafruit IO (nunca o con error), en orden."""
     conn = get_connection()
@@ -438,6 +467,15 @@ def get_sessions_pending_remote():
     ids = [fila["id"] for fila in cursor.fetchall()]
     conn.close()
     return ids
+
+
+def set_session_excel_path(sesion_id, ruta_excel):
+    """Guarda la ruta local del Excel con los datos en crudo de una sesión."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE sesiones_rehabilitacion SET ruta_excel = ? WHERE id = ?", (ruta_excel, sesion_id))
+    conn.commit()
+    conn.close()
 
 
 def get_session_summary(sesion_id):
@@ -478,13 +516,14 @@ def get_session_repetitions(sesion_id, tipo_movimiento=None):
 def get_session_samples(sesion_id):
     """
     Devuelve todas las muestras de ángulo de una sesión, en orden cronológico:
-    lista de dicts con tiempo_segundos, angulo y angulo_objetivo.
+    lista de dicts con tiempo_segundos, angulo, angulo_objetivo, repeticion, tipo_movimiento y angulo_inv_ev.
     Útil para graficar el movimiento real y para el informe.
     """
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT tiempo_segundos, angulo, angulo_objetivo FROM muestras_sesion
+        SELECT tiempo_segundos, angulo, angulo_objetivo, repeticion, tipo_movimiento, angulo_inv_ev
+        FROM muestras_sesion
         WHERE sesion_id = ?
         ORDER BY tiempo_segundos ASC
     """, (sesion_id,))
