@@ -13,7 +13,10 @@ se crea sola si no existe), junto a este archivo:
 
 Datos en crudo (Excel y JSON): fecha, paciente, articulación, nivel de resistencia,
 cantidad de flexiones y de extensiones, repeticiones completadas y las muestras del
-ángulo (tiempo y ángulo). No incluyen el ángulo objetivo. El JSON es además el que se
+ángulo (tiempo, ángulo y la repetición y el ejercicio a los que pertenece cada muestra).
+No incluyen el ángulo objetivo.
+En el tobillo incluyen además el ángulo de inversión-eversión (Wire3), que es solo de seguimiento: el
+PDF lo grafica, pero sin camino a seguir ni nivel de logro, porque no es parte del ejercicio. El JSON es además el que se
 sube a Adafruit IO al terminar la sesión (ver almacenamiento_remoto.py).
 
 Contenido del informe:
@@ -57,10 +60,10 @@ try:
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import cm
-    from reportlab.platypus import (CondPageBreak, Image, Paragraph, SimpleDocTemplate, Spacer, Table,
-                                    TableStyle)
+    from reportlab.platypus import (CondPageBreak, Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer,
+                                    Table, TableStyle)
 
-    from graficos import construir_figura_movimiento
+    from graficos import construir_figura_movimiento, construir_figura_seguimiento
     LIBRERIAS_DISPONIBLES = True
 except ImportError:
     LIBRERIAS_DISPONIBLES = False
@@ -228,6 +231,9 @@ def preparar_datos(sesion_id):
         "niveles": niveles,
         "nivel_general": nivel_logro_general(logros),
         "muestras": muestras,
+        "articulacion": resumen["articulacion"],
+        # Tobillo: ángulo de inversión-eversión (Wire3), solo seguimiento.
+        "seguimiento_inv_ev": any(m.get("angulo_inv_ev") is not None for m in muestras),
     }
 
 
@@ -237,8 +243,14 @@ def preparar_datos_crudos(sesion_id):
     fecha, paciente, articulación, nivel de resistencia, cantidad de flexiones y de extensiones,
     repeticiones completadas y muestras del ángulo. No incluye el ángulo objetivo.
 
-    Las muestras van en dos listas paralelas: tiempo_s (segundos desde el inicio de la sesión) y
-    angulo_grados (con signo respecto a la referencia: positivo = flexión, negativo = extensión).
+    Las muestras van en listas paralelas: tiempo_s (segundos desde el inicio de la sesión),
+    angulo_grados (con signo respecto a la referencia: positivo = flexión, negativo = extensión) y
+    repeticion (n.º de repetición a la que pertenece cada muestra; el reposo del inicio de cada
+    repetición cuenta dentro de ella). "repeticiones" dice qué ejercicio es cada repetición.
+    En el tobillo, angulo_grados es la plantiflexión-dorsiflexión (la del ejercicio guiado) y se agrega
+    angulo_inv_ev_grados (inversión-eversión, Wire3), una medición de seguimiento sin camino objetivo ni
+    nivel de logro; "angulos" describe cada serie y su signo.
+    En sesiones anteriores a registrar la repetición de cada muestra, esos valores son None.
     Lanza ValueError si la sesión no existe.
     """
     resumen = db.get_session_summary(sesion_id)
@@ -249,8 +261,24 @@ def preparar_datos_crudos(sesion_id):
 
     flex_ok = resumen["flexiones_completadas"] or 0
     ext_ok = resumen["extensiones_completadas"] or 0
-    return {
-        "version": 1,
+
+    ejercicio_de = {}  # n.º de repetición -> 'flexion' / 'extension' (a partir de las propias muestras)
+    for m in muestras:
+        if m["repeticion"] is not None:
+            ejercicio_de[m["repeticion"]] = m["tipo_movimiento"]
+
+    es_tobillo = resumen["articulacion"] == "Tobillo"
+    inv_ev = [m.get("angulo_inv_ev") for m in muestras]
+    tiene_inv_ev = any(v is not None for v in inv_ev)
+    angulos = {"angulo_grados": (
+        "plantiflexión-dorsiflexión (+ dorsiflexión, - plantiflexión); es el ángulo del ejercicio guiado"
+        if es_tobillo else "flexión-extensión (+ flexión, - extensión)")}
+    if tiene_inv_ev:
+        angulos["angulo_inv_ev_grados"] = (
+            "inversión-eversión (+ inversión, - eversión); medición de seguimiento, sin objetivo ni nivel de logro")
+
+    datos_crudos = {
+        "version": 2,
         "sesion_id": sesion_id,
         "fecha": resumen["fecha_inicio"],
         "paciente": {
@@ -267,11 +295,17 @@ def preparar_datos_crudos(sesion_id):
         "extensiones_completadas": ext_ok,
         "repeticiones_completadas": flex_ok + ext_ok,
         "duracion_segundos": resumen["duracion_segundos"],
+        "angulos": angulos,
+        "repeticiones": [{"numero": n, "ejercicio": ejercicio_de[n]} for n in sorted(ejercicio_de)],
         "muestras": {
             "tiempo_s": [round(m["tiempo_segundos"], 3) for m in muestras],
             "angulo_grados": [round(m["angulo"], 3) for m in muestras],
+            "repeticion": [m["repeticion"] for m in muestras],
         },
     }
+    if tiene_inv_ev:  # solo el tobillo: Wire3, inversión-eversión
+        datos_crudos["muestras"]["angulo_inv_ev_grados"] = [None if v is None else round(v, 3) for v in inv_ev]
+    return datos_crudos
 
 
 def serializar_json(datos):
@@ -331,6 +365,8 @@ def generar_archivos_sesion(sesion_id, carpeta=CARPETA_INFORMES):
     Genera el PDF, el Excel y el JSON de la sesión con el mismo nombre base. Si uno falla (por
     ejemplo, falta una librería) los demás se generan igual.
     Devuelve (rutas, errores): dos diccionarios con las claves "pdf", "excel" y "json".
+    Las rutas del PDF y del Excel quedan registradas en la base de datos, para abrirlas desde el
+    panel del médico.
     """
     base = _resolver_base(sesion_id, carpeta, None)
     rutas, errores = {}, {}
@@ -339,6 +375,11 @@ def generar_archivos_sesion(sesion_id, carpeta=CARPETA_INFORMES):
             rutas[clave] = funcion(sesion_id, carpeta, base=base)
         except Exception as e:
             errores[clave] = str(e)
+
+    if "pdf" in rutas:
+        db.set_session_report_path(sesion_id, rutas["pdf"])
+    if "excel" in rutas:
+        db.set_session_excel_path(sesion_id, rutas["excel"])
     return rutas, errores
 
 
@@ -383,13 +424,24 @@ def _construir_excel(ruta, datos):
     hoja.append([])
     hoja.append(["Notas"])
     notas_fila = hoja.max_row
-    for nota in (
+    notas = [
         "Valores tal como se registraron en la sesión; en esta hoja no se calculó nada.",
         "La cantidad de flexiones y de extensiones es la que se configuró para la sesión.",
         f"Una repetición se cuenta como completada si su completitud es de {UMBRAL_COMPLETA:.2f} o más.",
         "Hoja Muestras: tiempo en segundos desde el inicio de la sesión (después del conteo inicial).",
         "Ángulo en grados respecto a la posición de referencia: positivo = flexión, negativo = extensión.",
-    ):
+        "Repetición y Ejercicio indican a qué repetición pertenece cada muestra; el reposo del inicio de cada",
+        "repetición cuenta dentro de ella. Quedan vacías en sesiones registradas antes de esta función.",
+    ]
+    tiene_inv_ev = "angulo_inv_ev_grados" in datos["muestras"]
+    es_tobillo = datos["articulacion"] == "Tobillo"
+    if es_tobillo:
+        notas.append("Tobillo: el ángulo plantiflexión-dorsiflexión es el del ejercicio guiado (positivo = dorsiflexión, "
+                     "negativo = plantiflexión) y corresponde a flexión y extensión en Repetición y Ejercicio.")
+    if tiene_inv_ev:
+        notas.append("El ángulo inversión-eversión (positivo = inversión, negativo = eversión) es solo de seguimiento: "
+                     "no es parte del ejercicio, no tiene ángulo objetivo ni nivel de logro.")
+    for nota in notas:
         hoja.append([nota])
 
     hoja.column_dimensions["A"].width = 32
@@ -397,24 +449,40 @@ def _construir_excel(ruta, datos):
 
     # --- Hoja "Muestras": una fila por muestra ---
     muestras = libro.create_sheet("Muestras")
-    muestras.append(["Tiempo (s)", "Ángulo (°)"])
-    for tiempo, angulo in zip(datos["muestras"]["tiempo_s"], datos["muestras"]["angulo_grados"]):
-        muestras.append([tiempo, angulo])
+    columnas = ["Tiempo (s)", "Ángulo plantiflexión-dorsiflexión (°)" if es_tobillo else "Ángulo (°)",
+                "Repetición", "Ejercicio"]
+    if tiene_inv_ev:
+        columnas.append("Ángulo inversión-eversión (°)")
+    muestras.append(columnas)
+    nombre_ejercicio = {"flexion": "Flexión", "extension": "Extensión"}
+    ejercicio_de = {r["numero"]: nombre_ejercicio.get(r["ejercicio"]) for r in datos["repeticiones"]}
+    inv_ev = datos["muestras"].get("angulo_inv_ev_grados")
+    for i, (tiempo, angulo, repeticion) in enumerate(zip(datos["muestras"]["tiempo_s"], datos["muestras"]["angulo_grados"],
+                                                       datos["muestras"]["repeticion"])):
+        fila_muestra = [tiempo, angulo, repeticion, ejercicio_de.get(repeticion)]
+        if tiene_inv_ev:
+            fila_muestra.append(inv_ev[i])
+        muestras.append(fila_muestra)
     ultima = muestras.max_row
     for fila in range(2, ultima + 1):
         muestras.cell(row=fila, column=1).number_format = "0.000"
         muestras.cell(row=fila, column=2).number_format = "0.00"
+        muestras.cell(row=fila, column=3).number_format = "0"
+        muestras.cell(row=fila, column=3).alignment = Alignment(horizontal="center")
+        muestras.cell(row=fila, column=4).alignment = Alignment(horizontal="center")
+        if tiene_inv_ev:
+            muestras.cell(row=fila, column=5).number_format = "0.00"
     muestras.freeze_panes = "A2"
-    muestras.auto_filter.ref = f"A1:B{ultima}"
-    muestras.column_dimensions["A"].width = 14
-    muestras.column_dimensions["B"].width = 14
+    muestras.auto_filter.ref = f"A1:{'ABCDE'[len(columnas) - 1]}{ultima}"
+    for letra, ancho in (("A", 14), ("B", 38 if es_tobillo else 14), ("C", 13), ("D", 14), ("E", 31)):
+        muestras.column_dimensions[letra].width = ancho
 
     # --- Formato general: Arial en todas las celdas, encabezados resaltados ---
     for hoja_actual in libro.worksheets:
         for fila in hoja_actual.iter_rows():
             for celda in fila:
                 celda.font = fuente
-    for hoja_actual, ultima_columna in ((hoja, 2), (muestras, 2)):
+    for hoja_actual, ultima_columna in ((hoja, 2), (muestras, len(columnas))):
         for columna in range(1, ultima_columna + 1):
             celda = hoja_actual.cell(row=1, column=columna)
             celda.font = fuente_encabezado
@@ -474,9 +542,11 @@ def _construir_pdf(ruta, datos):
     historia.append(tabla_general)
 
     # 3) Gráfica de la sesión
-    historia.append(Paragraph("Gráfica de la sesión", estilos["seccion"]))
+    es_tobillo = datos["articulacion"] == "Tobillo"
+    titulo_grafica = "Gráfica de la sesión (plantiflexión-dorsiflexión)" if es_tobillo else "Gráfica de la sesión"
+    historia.append(Paragraph(titulo_grafica, estilos["seccion"]))
+    tamano = (8, 3.4)
     if datos["muestras"]:
-        tamano = (8, 3.4)
         figura = construir_figura_movimiento(datos["muestras"], tamano=tamano)
         imagen_png = io.BytesIO()
         figura.savefig(imagen_png, format="png", dpi=200)
@@ -485,6 +555,22 @@ def _construir_pdf(ruta, datos):
     else:
         historia.append(Paragraph("Esta sesión no tiene muestras de movimiento registradas.", estilos["nota"]))
 
+    # 3b) Tobillo: ángulo de inversión-eversión. Es solo seguimiento: sin camino a seguir ni nivel de logro.
+    if datos["seguimiento_inv_ev"]:
+        figura_seguimiento = construir_figura_seguimiento(datos["muestras"], tamano=tamano)
+        imagen_seguimiento = io.BytesIO()
+        figura_seguimiento.savefig(imagen_seguimiento, format="png", dpi=200)
+        imagen_seguimiento.seek(0)
+        historia.append(KeepTogether([
+            Paragraph("Ángulo de inversión-eversión (seguimiento)", estilos["seccion"]),
+            Paragraph(
+                "Medición de seguimiento durante el ejercicio. El dispositivo no está dedicado a rehabilitar la "
+                "inversión-eversión, así que esta gráfica no tiene trayectoria a seguir ni nivel de logro.",
+                estilos["nota"]),
+            Spacer(1, 4),
+            Image(imagen_seguimiento, width=ancho_util, height=ancho_util * tamano[1] / tamano[0]),
+        ]))
+
     # 4) Nivel de logro por repetición (si queda poco espacio en la página, empieza en la siguiente)
     historia.append(CondPageBreak(8 * cm))
     historia.append(Paragraph("Nivel de logro por repetición", estilos["seccion"]))
@@ -492,7 +578,9 @@ def _construir_pdf(ruta, datos):
         "La completitud de cada repetición es el porcentaje de su ejecución guiada que se logró seguir "
         "(burbujas recolectadas). Con 60 % o más la repetición es completa y su nivel de logro es alto "
         "(100 %). De 40 % a menos de 60 % es incompleta con nivel de logro medio (50 %). Con menos de "
-        "40 % es incompleta con nivel de logro bajo (0 %).", estilos["nota"]))
+        "40 % es incompleta con nivel de logro bajo (0 %)."
+        + (" Los niveles de logro corresponden a la plantiflexión-dorsiflexión, el movimiento que guía el juego."
+           if es_tobillo else ""), estilos["nota"]))
     historia.append(Spacer(1, 8))
 
     repeticiones = datos["repeticiones"]
