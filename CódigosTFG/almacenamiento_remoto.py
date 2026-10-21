@@ -37,7 +37,8 @@ Uso desde la terminal
     python almacenamiento_remoto.py --probar          comprueba usuario y clave
     python almacenamiento_remoto.py --sesion 12       envía la sesión 12 (--forzar para reenviar)
     python almacenamiento_remoto.py --pendientes      envía las sesiones completadas sin enviar
-    python almacenamiento_remoto.py --listar          muestra las sesiones guardadas en el feed
+    python almacenamiento_remoto.py --listar          muestra los envíos del feed y qué fragmentos tiene cada uno
+    python almacenamiento_remoto.py --verificar       comprueba en el feed que cada sesión 'enviada' esté completa
     python almacenamiento_remoto.py --descargar 12    recupera la sesión 12 como archivo JSON
 
 El juego lanza el envío de forma automática, en un proceso aparte, al terminar cada sesión
@@ -267,6 +268,24 @@ def _agrupar_registros(valores):
     return grupos
 
 
+def _esta_completo(grupo):
+    """Un envío está completo si están todos sus fragmentos, del 1 al total (el total viene en cada encabezado)."""
+    return all(i in grupo["partes"] for i in range(1, grupo["total"] + 1))
+
+
+def _rangos(indices):
+    """Resume los números de fragmento presentes: [1, 2, 3, 5] -> '1-3, 5'."""
+    numeros = sorted(indices)
+    tramos, inicio = [], None
+    for i, n in enumerate(numeros):
+        if inicio is None:
+            inicio = n
+        if i + 1 == len(numeros) or numeros[i + 1] != n + 1:
+            tramos.append(str(inicio) if inicio == n else f"{inicio}-{n}")
+            inicio = None
+    return ", ".join(tramos) if tramos else "ninguno"
+
+
 def reconstruir_json(sesion_id, valores):
     """
     Junta los fragmentos del último envío COMPLETO de la sesión y devuelve el texto del JSON.
@@ -275,7 +294,7 @@ def reconstruir_json(sesion_id, valores):
     """
     completos = [
         (subida, grupo) for (sesion, subida), grupo in _agrupar_registros(valores).items()
-        if sesion == sesion_id and all(i in grupo["partes"] for i in range(1, grupo["total"] + 1))
+        if sesion == sesion_id and _esta_completo(grupo)
     ]
     if not completos:
         raise ErrorAlmacenamiento(
@@ -357,9 +376,47 @@ def listar_sesiones(config=None):
             "subida": datetime.fromtimestamp(subida).strftime("%d/%m/%Y %H:%M"),
             "marca": subida,
             "fragmentos": f"{len(grupo['partes'])}/{grupo['total']}",
-            "completa": len(grupo["partes"]) == grupo["total"],
+            "presentes": _rangos(grupo["partes"]),
+            "completa": _esta_completo(grupo),
         })
     return sorted(filas, key=lambda fila: fila["marca"], reverse=True)
+
+
+def verificar_envios(config=None):
+    """
+    Comprueba, leyendo el feed, que cada sesión que la base de datos marca como 'enviada' esté completa
+    en Adafruit IO. Devuelve (resultados, pagina_llena); cada resultado es un dict con la sesión, el
+    resultado ('completo', 'incompleto' o 'ausente') y un detalle. Solo se leen los últimos 1000
+    registros: si el feed tiene más, una sesión muy antigua puede aparecer como ausente.
+    """
+    config = _config_obligatoria(config)
+    valores, pagina_llena = _leer_valores(config)
+    grupos = _agrupar_registros(valores)
+    resultados = []
+    for sesion_id in db.get_sessions_sent_remote():
+        envios = {subida: g for (sesion, subida), g in grupos.items() if sesion == sesion_id}
+        completos = [subida for subida, g in envios.items() if _esta_completo(g)]
+        if completos:
+            total = envios[max(completos)]["total"]
+            resultados.append({"sesion": sesion_id, "resultado": "completo", "detalle": f"{total}/{total} fragmentos"})
+        elif envios:
+            g = envios[max(envios)]
+            resultados.append({"sesion": sesion_id, "resultado": "incompleto",
+                               "detalle": f"{len(g['partes'])}/{g['total']} fragmentos (presentes: {_rangos(g['partes'])})"})
+        else:
+            resultados.append({"sesion": sesion_id, "resultado": "ausente", "detalle": "no aparece en el feed"})
+    return resultados, pagina_llena
+
+
+def url_feed(config=None):
+    """
+    Dirección web de la página del feed en Adafruit IO, donde se ven los registros (cada sesión son los
+    registros que empiezan con S<id>|). Devuelve None si Adafruit IO no está configurado.
+    """
+    config = config or cargar_configuracion()
+    if config is None:
+        return None
+    return f"{config['url_base']}/{config['usuario']}/feeds/{config['feed']}"
 
 
 def probar_conexion(config=None):
@@ -380,6 +437,7 @@ def main(argv=None):
     grupo.add_argument("--sesion", type=int, metavar="ID", help="envía la sesión indicada")
     grupo.add_argument("--pendientes", action="store_true", help="envía las sesiones completadas sin enviar")
     grupo.add_argument("--listar", action="store_true", help="muestra las sesiones guardadas en el feed")
+    grupo.add_argument("--verificar", action="store_true", help="comprueba que las sesiones enviadas estén completas")
     grupo.add_argument("--descargar", type=int, metavar="ID", help="recupera la sesión indicada como JSON")
     parser.add_argument("--forzar", action="store_true", help="con --sesion: reenvía aunque ya estuviera enviada")
     args = parser.parse_args(argv)
@@ -409,7 +467,22 @@ def main(argv=None):
                 print("No hay sesiones guardadas en el feed.")
             for fila in filas:
                 estado = "completa" if fila["completa"] else "INCOMPLETA"
-                print(f"Sesión {fila['sesion']:>4}  enviada {fila['subida']}  fragmentos {fila['fragmentos']} ({estado})")
+                extra = "" if fila["completa"] else f"  presentes: {fila['presentes']}"
+                print(f"Sesión {fila['sesion']:>4}  enviada {fila['subida']}  fragmentos {fila['fragmentos']} ({estado}){extra}")
+        elif args.verificar:
+            resultados, pagina_llena = verificar_envios()
+            if not resultados:
+                print("No hay sesiones marcadas como enviadas para verificar.")
+            problemas = 0
+            for r in resultados:
+                marca = "OK       " if r["resultado"] == "completo" else r["resultado"].upper().ljust(9)
+                print(f"Sesión {r['sesion']:>4}  {marca} {r['detalle']}")
+                if r["resultado"] != "completo":
+                    problemas += 1
+                    print(f"           para reenviarla: python almacenamiento_remoto.py --sesion {r['sesion']} --forzar")
+            if pagina_llena:
+                print("Aviso: solo se leyeron los últimos 1000 registros del feed; las sesiones más antiguas pueden aparecer como ausentes.")
+            return 1 if problemas else 0
         elif args.descargar is not None:
             ruta, pagina_llena = descargar_sesion(args.descargar)
             print("Sesión recuperada en:", ruta)
