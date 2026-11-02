@@ -49,10 +49,18 @@ dibujan en pantalla (DISTANCIA_ENTRE_BURBUJAS), no a intervalos de tiempo
 constantes, para que se vean igual de espaciadas en el movimiento y al
 mantener la posición.
 
+Pantalla y controles:
+El juego se abre en pantalla completa. La escena se dibuja en un lienzo lógico de alto ALTO
+(ANCHO se ajusta a la proporción del monitor para no dejar franjas negras) y se escala al
+monitor; los textos y la barra de progreso se dibujan directamente a la resolución real, para
+que se vean nítidos. Esc cancela la sesión y sale; F11 alterna pantalla completa/ventana.
+Arriba a la derecha hay una barra de progreso basada en el tiempo programado.
+
 Recursos gráficos (opcionales):
 Si existe una carpeta "recursos" junto a este archivo, se usan las imágenes
-que haya dentro (ver ARCHIVO_FONDO y SPRITES). El pez y las burbujas pueden
-ser hojas de sprites animadas, con los cuadros en fila. Lo que falte se
+que haya dentro (ver CAPAS_FONDO y SPRITES). El fondo se compone de varias
+capas con paralaje que se desplazan a distinta velocidad. El pez y las burbujas
+pueden ser hojas de sprites animadas, con los cuadros en fila. Lo que falte se
 dibuja con formas simples, así que se pueden ir agregando de a poco.
 
 Fin de la sesión:
@@ -76,6 +84,7 @@ import sys
 import math
 import time
 import argparse
+import functools
 import subprocess
 import threading
 
@@ -91,6 +100,8 @@ import microcontroller_comm as mc
 # Configuración general del juego
 # ---------------------------------------------------------------------------
 
+# Resolución lógica. ALTO es fijo (de él depende el área vertical del pez); ANCHO se ajusta en
+# ejecutar() a la proporción del monitor para que no queden franjas negras a los lados.
 ANCHO, ALTO = 1000, 600
 FPS = 60
 MARGEN_VERTICAL = 70
@@ -110,7 +121,7 @@ DURACION_CONTEO = 3              # segundos de cuenta regresiva antes de empezar
 # Las burbujas se colocan a distancia constante a lo largo del camino que
 # dibujan en pantalla (no a intervalos de tiempo constantes): así se ven igual
 # de espaciadas en la transición, al mantener la posición y en el retorno.
-DISTANCIA_ENTRE_BURBUJAS = 40    # píxeles entre burbujas consecutivas (más chico = más burbujas)
+DISTANCIA_ENTRE_BURBUJAS = 45    # píxeles entre burbujas consecutivas (más chico = más burbujas)
 PASO_MUESTREO_CAMINO = 0.01      # segundos; resolución con la que se recorre el camino al colocarlas
 
 RADIO_PEZ = 22
@@ -118,27 +129,44 @@ RADIO_BURBUJA = 12
 RADIO_COLISION = RADIO_PEZ + RADIO_BURBUJA + 4  # un poco de margen extra
 
 # Recursos gráficos opcionales, en la carpeta "recursos" junto a este archivo.
-# Usa PNG con fondo transparente (excepto el fondo). Lo que no exista se dibuja
-# con formas simples. La colisión NO depende de las imágenes sino de
+# Usa PNG con fondo transparente (excepto la capa más lejana del fondo). Lo que no exista se
+# dibuja con formas simples. La colisión NO depende de las imágenes sino de
 # RADIO_PEZ / RADIO_BURBUJA: si usas sprites mucho más grandes o pequeños, ajusta esos radios.
 CARPETA_RECURSOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recursos")
-ARCHIVO_FONDO = "fondo.png"  # sin animación; se escala al tamaño de la ventana
+
+# Fondo con paralaje: capas de la más lejana a la más cercana (se dibujan en este orden).
+# Formato: (archivo, factor de velocidad). El factor multiplica VELOCIDAD_SCROLL:
+# 0 = no se mueve, 1 = se mueve igual que las burbujas. Cada capa se escala a la altura
+# de la ventana conservando su proporción y se repite horizontalmente, así que lo ideal es
+# que sus bordes izquierdo y derecho empalmen (tileable). Las capas que no existan se omiten.
+CAPAS_FONDO = [
+    ("Sinky_Sub_BG.png", 0.0),
+    ("Sinky_Sub_Ruins_Whale.png", 0.2),
+    ("Sinky_Sub_Cliffs.png", 0.3),
+    #("Sinky_Sub_GodRays.png", 0.5),
+    ("Sinky_Sub_CloseRockKelo.png", 0.8),
+]
 
 # Sprites, que pueden ser animados. Cada archivo es una hoja con los cuadros de
 # la animación en fila (de izquierda a derecha; si hay varias filas, se leen de
 # arriba hacia abajo). Un archivo con un solo cuadro es una imagen fija.
 # Formato: nombre -> (archivo, tamaño de cada cuadro en el archivo, tamaño con que se dibuja)
-#   - tamaño de cada cuadro: None = cuadros cuadrados (lado = alto de la imagen).
+#   - tamaño de cada cuadro: None = cuadros cuadrados (lado = alto de la imagen);
+#     (ancho, alto) = tamaño en píxeles; {"columnas": c, "filas": f} = cuadrícula (el tamaño
+#     del cuadro sale de dividir la imagen). Los cuadros se leen de izquierda a derecha y de
+#     arriba hacia abajo, y se numeran desde 0.
+#   - cuarto valor (opcional): (primero, último) = usa solo ese rango de cuadros, ambos incluidos.
 #   - tamaño con que se dibuja: usa un múltiplo entero del cuadro (x2, x3...)
 #     para que el pixel art se vea nítido.
 SPRITES = {
     "pez": ("pez.png", (32, 16), (96, 48)),                # debe mirar hacia la derecha
-    "burbuja": ("burbuja.png", None, (32, 32)),             # una sola burbuja para todos los movimientos
-    "burbuja_recolectada": ("burbuja_recolectada.png", None, (32, 32)),  # opcional: animación al recolectar
+    # Hoja de 10x10 con 94 cuadros: 0-4 nacimiento, 5-88 parte del medio, 89-93 explosión.
+    "burbuja": ("burbuja.png", {"columnas": 10, "filas": 10}, (32, 32), (5, 88)),
+    "burbuja_recolectada": ("burbuja.png", {"columnas": 10, "filas": 10}, (32, 32), (89, 93)),
 }
 SUAVIZAR_IMAGENES = False  # False: pixel art (escalado nítido). True: ilustraciones (escalado suave)
 FPS_ANIMACION_PEZ = 8
-FPS_ANIMACION_BURBUJA = 6
+FPS_ANIMACION_BURBUJA = 20
 DURACION_ANIMACION_RECOLECTADA = 0.4  # segundos que dura la animación al recolectar una burbuja
 
 # Líneas de referencia de las 5 zonas. Conviene apagarlas (False) si el fondo ya tiene arte.
@@ -146,10 +174,13 @@ MOSTRAR_ZONAS = False
 
 # Rango angular (ROM) de referencia por articulación, en grados respecto a
 # la posición 0.
+
+# MODIFICAR SEGUN EL ROM DE LA IMPLEMENTACIÓN PARA MEJOR EXPERIENCIA DE USUARIOOOO
 ROM_CONFIG = {
     "Rodilla": {"flexion_max": 55, "extension_max": 50},
     # Para tobillo: "flexión" = dorsiflexión, "extensión" = plantarflexión.
-    "Tobillo": {"flexion_max": 30, "extension_max": 45},
+    # Revisar mejor, creo que están al revés
+    "Tobillo": {"flexion_max": 20, "extension_max": 30}, # dorsi flexion ~22°, plantiflexion ~35°
 }
 
 # Colores (tema acuático)
@@ -162,14 +193,44 @@ COLOR_BURBUJA_RECOLECTADA = (120, 255, 150)
 COLOR_ZONA_REFERENCIA = (255, 255, 255)
 COLOR_TEXTO = (255, 255, 255)
 
+# Texto con borde para que se lea sobre cualquier fondo
+COLOR_BORDE_TEXTO = (0, 0, 0)
+GROSOR_BORDE_TEXTO = 2          # píxeles de borde para el texto normal
+
+# Barra de progreso (esquina superior derecha)
+BARRA_ANCHO = 220
+BARRA_ALTO = 22
+BARRA_MARGEN = 20
+BARRA_GROSOR_MARCO = 3
+COLOR_BARRA_MARCO = (240, 180, 40)    # dorado cálido
+COLOR_BARRA_VACIA = (225, 238, 248)   # parte aún sin recorrer (clara, para que contraste con el azul)
+COLOR_BARRA_RELLENO = (15, 40, 110)   # azul oscuro
+
+
+@functools.lru_cache(maxsize=256)
+def render_con_borde(fuente, texto, color=COLOR_TEXTO, color_borde=COLOR_BORDE_TEXTO,
+                     grosor=GROSOR_BORDE_TEXTO):
+    """Devuelve una superficie con el texto y un contorno alrededor (con caché)."""
+    base = fuente.render(texto, True, color)
+    borde = fuente.render(texto, True, color_borde)
+    ancho, alto = base.get_size()
+    superficie = pygame.Surface((ancho + 2 * grosor, alto + 2 * grosor), pygame.SRCALPHA)
+    for dx in range(-grosor, grosor + 1):
+        for dy in range(-grosor, grosor + 1):
+            if dx * dx + dy * dy <= grosor * grosor + 1:
+                superficie.blit(borde, (grosor + dx, grosor + dy))
+    superficie.blit(base, (grosor, grosor))
+    return superficie
+
 
 def cargar_recursos():
     """
     Carga los recursos gráficos que existan en CARPETA_RECURSOS. Devuelve
     {nombre: [cuadros]}: una animación es una lista de cuadros y una imagen
-    fija es una lista de uno solo. Los recursos que falten no aparecen (el
-    juego usa formas simples en su lugar). Debe llamarse después de crear la
-    ventana (convert_alpha lo requiere).
+    fija es una lista de uno solo. Las capas del fondo van aparte, en
+    recursos["fondo_capas"] = [(superficie, factor_de_velocidad), ...].
+    Los recursos que falten no aparecen (el juego usa formas simples en su
+    lugar). Debe llamarse después de crear la ventana (convert_alpha lo requiere).
     """
     recursos = {}
 
@@ -188,16 +249,29 @@ def cargar_recursos():
             print(f"[juego] No se pudo cargar {archivo}: {e}")
             return None
 
-    fondo = cargar(ARCHIVO_FONDO)
-    if fondo is not None:
-        recursos["fondo"] = [escalar(fondo, (ANCHO, ALTO))]
+    # Capas del fondo: se escalan a la altura de la ventana conservando la proporción.
+    capas = []
+    for archivo, factor in CAPAS_FONDO:
+        imagen = cargar(archivo)
+        if imagen is None:
+            continue
+        ancho_img, alto_img = imagen.get_size()
+        ancho_escalado = max(1, round(ancho_img * ALTO / alto_img))
+        capas.append((escalar(imagen, (ancho_escalado, ALTO)), factor))
+    if capas:
+        recursos["fondo_capas"] = capas
 
-    for nombre, (archivo, tamano_cuadro, tamano_dibujo) in SPRITES.items():
+    for nombre, (archivo, tamano_cuadro, tamano_dibujo, *resto) in SPRITES.items():
+        rango = resto[0] if resto else None  # (primer cuadro, último cuadro), ambos incluidos
         hoja = cargar(archivo)
         if hoja is None:
             continue
         ancho, alto = hoja.get_size()
-        ancho_cuadro, alto_cuadro = tamano_cuadro or (alto, alto)  # None -> cuadros cuadrados
+        if isinstance(tamano_cuadro, dict):  # cuadrícula: columnas x filas
+            ancho_cuadro = ancho // tamano_cuadro["columnas"]
+            alto_cuadro = alto // tamano_cuadro["filas"]
+        else:
+            ancho_cuadro, alto_cuadro = tamano_cuadro or (alto, alto)  # None -> cuadros cuadrados
         columnas, filas = ancho // ancho_cuadro, alto // alto_cuadro
 
         if columnas == 0 or filas == 0:
@@ -210,12 +284,21 @@ def cargar_recursos():
                 hoja.subsurface((c * ancho_cuadro, f * alto_cuadro, ancho_cuadro, alto_cuadro))
                 for f in range(filas) for c in range(columnas)
             ]
+        if rango is not None:
+            cuadros = cuadros[rango[0]:rango[1] + 1]
+            if not cuadros:
+                print(f"[juego] Aviso: el rango {rango} de {archivo} no tiene cuadros; revisa SPRITES.")
+                continue
         recursos[nombre] = [escalar(cuadro, tamano_dibujo) for cuadro in cuadros]
 
-    resumen = ", ".join(
-        f"{nombre} ({len(c)} cuadro{'s' if len(c) != 1 else ''})" for nombre, c in recursos.items()
-    )
-    print("[juego] Recursos gráficos cargados:", resumen or "ninguno (se usan formas simples)")
+    partes = []
+    if capas:
+        partes.append(f"fondo ({len(capas)} capa{'s' if len(capas) != 1 else ''})")
+    partes += [
+        f"{nombre} ({len(c)} cuadro{'s' if len(c) != 1 else ''})"
+        for nombre, c in recursos.items() if nombre != "fondo_capas"
+    ]
+    print("[juego] Recursos gráficos cargados:", ", ".join(partes) or "ninguno (se usan formas simples)")
     return recursos
 
 
@@ -304,11 +387,17 @@ class JuegoRehabilitacion:
                 extension_max=self.extension_max,
             )
 
-        self.pantalla = None
+        self.pantalla = None   # lienzo lógico (ANCHO x ALTO) donde se dibuja la escena
+        self.ventana = None    # pantalla real del monitor
+        self.pantalla_completa = True
+        self.escala = 1.0      # tamaño real / tamaño lógico
+        self.offset = (0, 0)   # esquina del lienzo escalado dentro de la ventana
+        self.tam_lienzo = (ANCHO, ALTO)
+        self._escalado = None
+        self.fuentes = {}      # fuentes a resolución real (ver _configurar_ventana)
         self.estado = "conteo"  # "conteo" -> "jugando" -> "terminado"
         self.tiempo_inicio_conteo = None
         self.recursos = {}  # imágenes cargadas (ver cargar_recursos)
-        self.fuente_conteo = None
         self.tiempo_inicio_sesion = None
         self.duracion_final = None  # se fija al terminar, para congelar la escena
         self.tiempo_fin_estado = None
@@ -683,19 +772,63 @@ class JuegoRehabilitacion:
 
     # -- Bucle principal --------------------------------------------------------------
 
+    def _configurar_ventana(self, pantalla_completa):
+        """
+        Crea (o recrea) la ventana real y calcula cómo se escala el lienzo lógico. Las fuentes se
+        crean a tamaño real (tamaño base x escala), así el texto no se agranda ni se ve borroso.
+        """
+        if pantalla_completa:
+            self.ventana = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            self.ventana = pygame.display.set_mode((ANCHO, ALTO))
+        self.pantalla_completa = pantalla_completa
+        pygame.mouse.set_visible(not pantalla_completa)
+
+        if self.pantalla is None:
+            self.pantalla = pygame.Surface((ANCHO, ALTO))
+
+        ancho_v, alto_v = self.ventana.get_size()
+        self.escala = min(ancho_v / ANCHO, alto_v / ALTO)
+        self.tam_lienzo = (round(ANCHO * self.escala), round(ALTO * self.escala))
+        self.offset = ((ancho_v - self.tam_lienzo[0]) // 2, (alto_v - self.tam_lienzo[1]) // 2)
+        self._escalado = pygame.Surface(self.tam_lienzo, 0, self.pantalla)
+
+        self.fuentes = {
+            "normal": pygame.font.SysFont(None, max(1, round(26 * self.escala))),
+            "grande": pygame.font.SysFont(None, max(1, round(48 * self.escala))),
+            "conteo": pygame.font.SysFont(None, max(1, round(220 * self.escala))),
+        }
+
+    def _presentar(self):
+        """Escala el lienzo lógico a la ventana real."""
+        if self.tam_lienzo == (ANCHO, ALTO):
+            lienzo = self.pantalla
+        else:
+            if SUAVIZAR_IMAGENES:
+                pygame.transform.smoothscale(self.pantalla, self.tam_lienzo, self._escalado)
+            else:
+                pygame.transform.scale(self.pantalla, self.tam_lienzo, self._escalado)
+            lienzo = self._escalado
+        if self.offset != (0, 0):
+            self.ventana.fill((0, 0, 0))  # franjas, solo si la proporción de la ventana no coincide
+        self.ventana.blit(lienzo, self.offset)
+
     def ejecutar(self):
+        global ANCHO
         pygame.init()
-        self.pantalla = pygame.display.set_mode((ANCHO, ALTO))
+        # El alto lógico es fijo; el ancho se ajusta a la proporción del monitor (así la imagen
+        # llena toda la pantalla sin franjas negras y el área vertical del pez no cambia).
+        info = pygame.display.Info()  # antes de crear la ventana: tamaño del escritorio
+        if info.current_w > 0 and info.current_h > 0:
+            ANCHO = round(ALTO * info.current_w / info.current_h)
+        self._configurar_ventana(True)
         pygame.display.set_caption(f"Rehabilitación - {self.articulacion}")
         reloj = pygame.time.Clock()
-        fuente = pygame.font.SysFont(None, 26)
-        fuente_grande = pygame.font.SysFont(None, 48)
-        self.fuente_conteo = pygame.font.SysFont(None, 220)
         self.recursos = cargar_recursos()
 
         self.pez = Pez(FISH_X)
 
-        if not self._conectar_e_iniciar(fuente):
+        if not self._conectar_e_iniciar():
             pygame.quit()
             sys.exit(1)
 
@@ -707,6 +840,11 @@ class JuegoRehabilitacion:
                 for evento in pygame.event.get():
                     if evento.type == pygame.QUIT:
                         corriendo = False  # si aún se está jugando, se cancela en el finally
+                    elif evento.type == pygame.KEYDOWN:
+                        if evento.key == pygame.K_ESCAPE:
+                            corriendo = False  # cancela la sesión (lo maneja el finally)
+                        elif evento.key == pygame.K_F11:
+                            self._configurar_ventana(not self.pantalla_completa)
 
                 if self.estado == "conteo":
                     self._actualizar_conteo()
@@ -720,7 +858,7 @@ class JuegoRehabilitacion:
                     if time.time() - self.tiempo_fin_estado > 5:
                         corriendo = False
 
-                self._dibujar(fuente, fuente_grande)
+                self._dibujar()
                 pygame.display.flip()
         finally:
             # Aunque se cierre la ventana o ocurra un error a medio juego, se
@@ -733,13 +871,13 @@ class JuegoRehabilitacion:
 
     # -- Comunicación inicial con el microcontrolador ------------------------------------
 
-    def _conectar_e_iniciar(self, fuente):
+    def _conectar_e_iniciar(self):
         """
         Abre la conexión, envía la señal de INICIO con el nivel de resistencia
         y comienza a escuchar el ángulo. Devuelve True si todo salió bien. Si
         falla, muestra el error en pantalla y marca la sesión como cancelada.
         """
-        self._mostrar_mensaje("Conectando con el microcontrolador...", fuente)
+        self._mostrar_mensaje("Conectando con el microcontrolador...")
         try:
             self.conexion.connect()
             self.conexion.send_start_signal(self.nivel_resistencia, self.codigo_articulacion)
@@ -753,7 +891,7 @@ class JuegoRehabilitacion:
             db.finalize_session(self.sesion_id, 0, 0, 0, estado="cancelada")
             self._mostrar_mensaje(
                 ["No se pudo conectar con el microcontrolador.", str(e)[:90]],
-                fuente, segundos=6
+                segundos=6
             )
             return False
 
@@ -764,17 +902,15 @@ class JuegoRehabilitacion:
         self.tiempo_inicio_conteo = time.time()
         return True
 
-    def _mostrar_mensaje(self, lineas, fuente, segundos=0):
+    def _mostrar_mensaje(self, lineas, segundos=0):
         """Muestra un mensaje centrado; si segundos > 0 lo mantiene ese tiempo."""
         if isinstance(lineas, str):
             lineas = [lineas]
         fin = time.time() + segundos
         while True:
-            self.pantalla.fill(COLOR_FONDO_ABAJO)
+            self.ventana.fill(COLOR_FONDO_ABAJO)
             for i, linea in enumerate(lineas):
-                texto = fuente.render(linea, True, COLOR_TEXTO)
-                rect = texto.get_rect(center=(ANCHO // 2, ALTO // 2 - 20 + i * 36))
-                self.pantalla.blit(texto, rect)
+                self._texto("normal", linea, ANCHO / 2, ALTO / 2 - 20 + i * 36)
             pygame.display.flip()
 
             if time.time() >= fin:
@@ -787,24 +923,62 @@ class JuegoRehabilitacion:
 
     # -- Dibujo -------------------------------------------------------------------------
 
-    def _dibujar(self, fuente, fuente_grande):
-        fondo = self._cuadro("fondo")
-        if fondo is not None:
-            self.pantalla.blit(fondo, (0, 0))
+    def _texto(self, fuente, texto, x, y, centrado=True, color=COLOR_TEXTO, grosor=GROSOR_BORDE_TEXTO):
+        """
+        Dibuja texto con borde directamente en la ventana real (nítido). (x, y) está en
+        coordenadas lógicas; el tamaño de la fuente y del borde ya incluyen la escala.
+        """
+        borde = max(1, round(grosor * self.escala))
+        superficie = render_con_borde(self.fuentes[fuente], texto, color=color, grosor=borde)
+        pos = (self.offset[0] + x * self.escala, self.offset[1] + y * self.escala)
+        if centrado:
+            rect = superficie.get_rect(center=(round(pos[0]), round(pos[1])))
         else:
-            self.pantalla.fill(COLOR_FONDO_ARRIBA)
-            pygame.draw.rect(self.pantalla, COLOR_FONDO_ABAJO, (0, ALTO // 2, ANCHO, ALTO // 2))
+            rect = superficie.get_rect(topleft=(round(pos[0]), round(pos[1])))
+        self.ventana.blit(superficie, rect)
 
+    def _dibujar(self):
+        # 1) Escena en el lienzo lógico
+        self._dibujar_fondo()
         if MOSTRAR_ZONAS:
             self._dibujar_zonas()
         self._dibujar_burbujas()
         self.pez.dibujar(self.pantalla, self._cuadro("pez", FPS_ANIMACION_PEZ))
-        self._dibujar_hud(fuente)
+        if self.estado == "terminado":
+            velo = pygame.Surface((ANCHO, ALTO))
+            velo.set_alpha(160)
+            velo.fill((0, 0, 0))
+            self.pantalla.blit(velo, (0, 0))
 
+        # 2) Se escala a la ventana y encima se dibuja lo que debe verse nítido (resolución real)
+        self._presentar()
+        self._dibujar_hud()
+        self._dibujar_barra_progreso()
         if self.estado == "conteo":
-            self._dibujar_conteo(fuente)
+            self._dibujar_conteo()
         elif self.estado == "terminado":
-            self._dibujar_pantalla_final(fuente, fuente_grande)
+            self._dibujar_pantalla_final()
+
+    def _dibujar_fondo(self):
+        """
+        Dibuja el fondo. Si hay capas de paralaje, cada una se desplaza a su propia velocidad
+        (VELOCIDAD_SCROLL * factor) según el tiempo de la sesión: no se mueven durante el conteo
+        y se detienen al terminar, igual que las burbujas.
+        """
+        capas = self.recursos.get("fondo_capas")
+        if not capas:
+            self.pantalla.fill(COLOR_FONDO_ARRIBA)
+            pygame.draw.rect(self.pantalla, COLOR_FONDO_ABAJO, (0, ALTO // 2, ANCHO, ALTO // 2))
+            return
+
+        elapsed = self._tiempo_transcurrido()
+        for superficie, factor in capas:
+            ancho_capa = superficie.get_width()
+            desplazamiento = (elapsed * VELOCIDAD_SCROLL * factor) % ancho_capa
+            x = -int(desplazamiento)
+            while x < ANCHO:  # repite la capa hasta cubrir toda la ventana
+                self.pantalla.blit(superficie, (x, 0))
+                x += ancho_capa
 
     def _dibujar_zonas(self):
         alto_util = ALTO - 2 * MARGEN_VERTICAL
@@ -856,7 +1030,7 @@ class JuegoRehabilitacion:
         else:
             pygame.draw.circle(self.pantalla, COLOR_BURBUJA, centro, RADIO_BURBUJA, width=2)
 
-    def _dibujar_hud(self, fuente):
+    def _dibujar_hud(self):
         pct_flex = self._calcular_porcentaje("flexion")
         pct_ext = self._calcular_porcentaje("extension")
         textos = [
@@ -866,32 +1040,46 @@ class JuegoRehabilitacion:
             + (f"  ({pct_ext:.0f}%)" if pct_ext is not None else ""),
         ]
         for i, texto in enumerate(textos):
-            superficie = fuente.render(texto, True, COLOR_TEXTO)
-            self.pantalla.blit(superficie, (20, 15 + i * 26))
+            self._texto("normal", texto, 20, 15 + i * 26, centrado=False)
 
         if self.simulacion:
-            aviso = fuente.render("MODO SIMULACIÓN (sin microcontrolador)", True, (255, 214, 102))
-            self.pantalla.blit(aviso, (20, ALTO - 34))
+            self._texto("normal", "MODO SIMULACIÓN (sin microcontrolador)", 20, ALTO - 34,
+                        centrado=False, color=(255, 214, 102))
 
-    def _dibujar_conteo(self, fuente):
+    def _dibujar_barra_progreso(self):
+        """Barra en la esquina superior derecha (a resolución real): avance según el tiempo programado."""
+        if self.duracion_ruta > 0:
+            progreso = min(1.0, max(0.0, self._tiempo_transcurrido() / self.duracion_ruta))
+        else:
+            progreso = 0.0
+
+        e = self.escala
+        marco = pygame.Rect(
+            round(self.offset[0] + (ANCHO - BARRA_MARGEN - BARRA_ANCHO) * e),
+            round(self.offset[1] + BARRA_MARGEN * e),
+            round(BARRA_ANCHO * e),
+            round(BARRA_ALTO * e),
+        )
+        grosor = max(1, round(BARRA_GROSOR_MARCO * e))
+        pygame.draw.rect(self.ventana, COLOR_BARRA_VACIA, marco, border_radius=round(8 * e))
+
+        interior = marco.inflate(-2 * grosor, -2 * grosor)
+        ancho_relleno = int(interior.width * progreso)
+        if ancho_relleno > 0:
+            pygame.draw.rect(self.ventana, COLOR_BARRA_RELLENO,
+                             (interior.x, interior.y, ancho_relleno, interior.height),
+                             border_radius=round(5 * e))
+
+        pygame.draw.rect(self.ventana, COLOR_BARRA_MARCO, marco, width=grosor, border_radius=round(8 * e))
+
+    def _dibujar_conteo(self):
         restante = DURACION_CONTEO - (time.time() - self.tiempo_inicio_conteo)
         numero = str(max(1, math.ceil(restante)))
-        centro = (ANCHO // 2, ALTO // 2 - 30)
 
-        sombra = self.fuente_conteo.render(numero, True, (0, 0, 0))
-        principal = self.fuente_conteo.render(numero, True, COLOR_TEXTO)
-        self.pantalla.blit(sombra, sombra.get_rect(center=(centro[0] + 5, centro[1] + 5)))
-        self.pantalla.blit(principal, principal.get_rect(center=centro))
+        self._texto("conteo", numero, ANCHO // 2, ALTO // 2 - 30, grosor=8)
+        self._texto("normal", "Prepárate: colócate en la posición de reposo", ANCHO // 2, ALTO // 2 + 90)
 
-        mensaje = fuente.render("Prepárate: colócate en la posición de reposo", True, COLOR_TEXTO)
-        self.pantalla.blit(mensaje, mensaje.get_rect(center=(ANCHO // 2, ALTO // 2 + 90)))
-
-    def _dibujar_pantalla_final(self, fuente, fuente_grande):
-        overlay = pygame.Surface((ANCHO, ALTO))
-        overlay.set_alpha(160)
-        overlay.fill((0, 0, 0))
-        self.pantalla.blit(overlay, (0, 0))
-
+    def _dibujar_pantalla_final(self):
         pct_flex = self._calcular_porcentaje("flexion")
         pct_ext = self._calcular_porcentaje("extension")
 
@@ -902,17 +1090,13 @@ class JuegoRehabilitacion:
             lineas.append(f"Extensión: {pct_ext:.0f}%")
 
         for i, linea in enumerate(lineas):
-            texto = fuente_grande.render(linea, True, COLOR_TEXTO)
-            rect = texto.get_rect(center=(ANCHO // 2, ALTO // 2 - 30 + i * 45))
-            self.pantalla.blit(texto, rect)
+            self._texto("grande", linea, ANCHO // 2, ALTO // 2 - 30 + i * 45, grosor=3)
 
         y_nota = ALTO // 2 - 30 + len(lineas) * 45 + 25
         for mensaje in (self.mensaje_informe, self.mensaje_remoto):
             if mensaje:
-                nota = fuente.render(mensaje, True, COLOR_TEXTO)
-                self.pantalla.blit(nota, nota.get_rect(center=(ANCHO // 2, y_nota)))
+                self._texto("normal", mensaje, ANCHO // 2, y_nota)
                 y_nota += 28
-
 
 # ---------------------------------------------------------------------------
 # Punto de entrada
