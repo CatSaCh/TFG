@@ -21,8 +21,26 @@ COLOR_CAMINO_GUIADO = "#8A98A0"
 COLOR_INVERSION = "#4F63B0"   # azul: inversión (gráfica de seguimiento del tobillo)
 COLOR_EVERSION = "#B08A3E"    # ocre: eversión
 
+# Nombres y colores con los que la gráfica de movimiento muestra los dos sentidos del ángulo.
+# Por defecto: flexión (+) y extensión (−). Para el ejercicio INV-EV del tobillo: inversión (+) y eversión (−).
+ETIQUETAS_FLEXION_EXTENSION = {
+    "pos": "Flexión", "neg": "Extensión",
+    "color_pos": COLOR_FLEXION, "color_neg": COLOR_EXTENSION,
+    "ylabel": "Ángulo respecto a la referencia (°)",
+}
+ETIQUETAS_INV_EV = {
+    "pos": "Inversión", "neg": "Eversión",
+    "color_pos": COLOR_INVERSION, "color_neg": COLOR_EVERSION,
+    "ylabel": "Ángulo de inversión-eversión (°)",
+}
 
-def construir_figura_movimiento(muestras, tamano=(8, 3.4)):
+
+def etiquetas_para_ejercicio(ejercicio):
+    """Etiquetas de la gráfica de movimiento según el ejercicio de la sesión ('INV-EV' u otro/None)."""
+    return ETIQUETAS_INV_EV if ejercicio == "INV-EV" else ETIQUETAS_FLEXION_EXTENSION
+
+
+def construir_figura_movimiento(muestras, tamano=(8, 3.4), etiquetas=None):
     """
     Gráfica del movimiento real durante una sesión: ángulo (con signo, respecto
     a la referencia) en función del tiempo. Flexión (+) y extensión (-) van en
@@ -32,7 +50,10 @@ def construir_figura_movimiento(muestras, tamano=(8, 3.4)):
     muestras: lista de dicts con tiempo_segundos, angulo y angulo_objetivo
     (como la que devuelve db.get_session_samples).
     tamano: (ancho, alto) de la figura en pulgadas.
+    etiquetas: nombres y colores de los dos sentidos (ver ETIQUETAS_FLEXION_EXTENSION y ETIQUETAS_INV_EV, o
+    etiquetas_para_ejercicio). Por defecto, flexión (+) y extensión (−).
     """
+    etiquetas = etiquetas or ETIQUETAS_FLEXION_EXTENSION
     tiempos = [m["tiempo_segundos"] for m in muestras]
     angulos = [m["angulo"] for m in muestras]
     objetivos = [m["angulo_objetivo"] for m in muestras]
@@ -50,19 +71,19 @@ def construir_figura_movimiento(muestras, tamano=(8, 3.4)):
 
     # Áreas sombreadas: distinguen flexión y extensión dentro de la misma gráfica.
     ax.fill_between(tiempos, 0, angulos, where=[a >= 0 for a in angulos],
-                    interpolate=True, color=COLOR_FLEXION, alpha=0.18)
+                    interpolate=True, color=etiquetas["color_pos"], alpha=0.18)
     ax.fill_between(tiempos, 0, angulos, where=[a < 0 for a in angulos],
-                    interpolate=True, color=COLOR_EXTENSION, alpha=0.18)
+                    interpolate=True, color=etiquetas["color_neg"], alpha=0.18)
     ax.plot(tiempos, angulos, linewidth=1.8, color=COLOR_LINEA, label="Movimiento real")
 
     ax.axhline(0, color=COLOR_TEXTO_SECUNDARIO, linewidth=1)  # posición de referencia
-    ax.text(0.01, 0.96, "Flexión (+)", transform=ax.transAxes, va="top", ha="left",
-            fontsize=9, color=COLOR_FLEXION)
-    ax.text(0.01, 0.04, "Extensión (−)", transform=ax.transAxes, va="bottom", ha="left",
-            fontsize=9, color=COLOR_EXTENSION)
+    ax.text(0.01, 0.96, f"{etiquetas['pos']} (+)", transform=ax.transAxes, va="top", ha="left",
+            fontsize=9, color=etiquetas["color_pos"])
+    ax.text(0.01, 0.04, f"{etiquetas['neg']} (−)", transform=ax.transAxes, va="bottom", ha="left",
+            fontsize=9, color=etiquetas["color_neg"])
 
     ax.set_xlabel("Tiempo (s)")
-    ax.set_ylabel("Ángulo respecto a la referencia (°)")
+    ax.set_ylabel(etiquetas["ylabel"])
     ax.grid(True, alpha=0.25)
     for borde in ("top", "right"):
         ax.spines[borde].set_visible(False)
@@ -74,7 +95,8 @@ def construir_figura_movimiento(muestras, tamano=(8, 3.4)):
 def construir_figura_seguimiento(muestras, tamano=(8, 3.4)):
     """
     Gráfica del ángulo de inversión-eversión del tobillo (Wire3) durante la sesión: solo la medición, en
-    función del tiempo. Es un ángulo de SEGUIMIENTO, no parte del ejercicio, así que no lleva camino a
+    función del tiempo. Es un ángulo de SEGUIMIENTO (en el ejercicio PLA-DOR del tobillo; el ejercicio INV-EV
+    usa construir_figura_movimiento con ETIQUETAS_INV_EV), no parte del ejercicio, así que no lleva camino a
     seguir ni nada que sugiera un objetivo o un nivel de logro. Inversión (+) arriba de la línea de 0° y
     eversión (-) abajo.
 
