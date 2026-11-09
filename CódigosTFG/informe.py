@@ -8,6 +8,8 @@ se crea sola si no existe), junto a este archivo:
     Apellidos Nombre - Articulación - AAAA-MM-DD.xlsx   datos en crudo, para procesar en Excel
     Apellidos Nombre - Articulación - AAAA-MM-DD.json   los mismos datos en crudo, en JSON
 
+    En el tobillo, la articulación del nombre incluye el ejercicio: "Tobillo PLA-DOR" o "Tobillo INV-EV".
+
     Si ya existen, por ejemplo dos sesiones el mismo día, se agrega " (2)", " (3)"...
     a los tres archivos para no sobrescribir los anteriores.
 
@@ -15,9 +17,14 @@ Datos en crudo (Excel y JSON): fecha, paciente, articulación, nivel de resisten
 cantidad de flexiones y de extensiones, repeticiones completadas y las muestras del
 ángulo (tiempo, ángulo y la repetición y el ejercicio a los que pertenece cada muestra).
 No incluyen el ángulo objetivo.
-En el tobillo incluyen además el ángulo de inversión-eversión (Wire3), que es solo de seguimiento: el
-PDF lo grafica, pero sin camino a seguir ni nivel de logro, porque no es parte del ejercicio. El JSON es además el que se
-sube a Adafruit IO al terminar la sesión (ver almacenamiento_remoto.py).
+En el tobillo con el ejercicio PLA-DOR incluyen además el ángulo de inversión-eversión (Wire3), que es solo
+de seguimiento: el PDF lo grafica, pero sin camino a seguir ni nivel de logro, porque no es parte del ejercicio.
+Con el ejercicio INV-EV (inversión-eversión), el ángulo guiado ES la inversión-eversión: sus datos, su gráfica
+(con camino guiado) y su nivel de logro reemplazan a los de plantiflexión-dorsiflexión, y en el informe solo
+aparece esa gráfica. En esas sesiones la inversión cuenta como el movimiento "positivo" (en los campos
+flexiones_*) y la eversión como el "negativo" (extensiones_*); el JSON lo aclara en "modo_ejercicio" y
+"movimientos". El JSON es además el que se sube a Adafruit IO al terminar la sesión (ver
+almacenamiento_remoto.py).
 
 Contenido del informe:
     1. Encabezado: "Informe de sesión de rehabilitación de paciente (Apellidos Nombre)"
@@ -63,7 +70,7 @@ try:
     from reportlab.platypus import (CondPageBreak, Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer,
                                     Table, TableStyle)
 
-    from graficos import construir_figura_movimiento, construir_figura_seguimiento
+    from graficos import construir_figura_movimiento, construir_figura_seguimiento, etiquetas_para_ejercicio
     LIBRERIAS_DISPONIBLES = True
 except ImportError:
     LIBRERIAS_DISPONIBLES = False
@@ -150,6 +157,12 @@ def ruta_base_informe(usuario, articulacion, fecha_inicio, carpeta=CARPETA_INFOR
     return base
 
 
+def _nombre_articulacion(resumen):
+    """Articulación para el nombre de los archivos; en el tobillo incluye el ejercicio (PLA-DOR / INV-EV)."""
+    ejercicio = db.normalizar_ejercicio(resumen["articulacion"], resumen.get("ejercicio"))
+    return resumen["articulacion"] if ejercicio is None else f"{resumen['articulacion']} {ejercicio}"
+
+
 def _formatear_fecha(fecha_iso):
     try:
         return datetime.fromisoformat(fecha_iso).strftime("%d/%m/%Y %H:%M")
@@ -181,30 +194,36 @@ def preparar_datos(sesion_id):
     muestras = db.get_session_samples(sesion_id)
 
     nombre = nombre_paciente(paciente)
-    flex_obj = resumen["flexiones_objetivo"]
-    ext_obj = resumen["extensiones_objetivo"]
+    ejercicio = db.normalizar_ejercicio(resumen["articulacion"], resumen.get("ejercicio"))  # tobillo: PLA-DOR / INV-EV
+    etq = db.get_exercise_labels(resumen["articulacion"], ejercicio)  # nombres de los dos movimientos
+    flex_obj = resumen["flexiones_objetivo"]   # en INV-EV: inversiones
+    ext_obj = resumen["extensiones_objetivo"]  # en INV-EV: eversiones
     flex_ok = resumen["flexiones_completadas"] or 0
     ext_ok = resumen["extensiones_completadas"] or 0
     partes_resumen = []
     if ext_obj > 0:
-        partes_resumen.append(f"Extensiones: {ext_ok}/{ext_obj}.")
+        partes_resumen.append(f"{etq['neg_pl']}: {ext_ok}/{ext_obj}.")
     if flex_obj > 0:
-        partes_resumen.append(f"Flexiones: {flex_ok}/{flex_obj}.")
+        partes_resumen.append(f"{etq['pos_pl']}: {flex_ok}/{flex_obj}.")
 
     filas_generales = [
         ("Fecha", _formatear_fecha(resumen["fecha_inicio"])),
         ("Paciente", nombre),
         ("Articulación entrenada", resumen["articulacion"]),
+    ]
+    if ejercicio is not None:
+        filas_generales.append(("Ejercicio", etq["ejercicio"]))
+    filas_generales += [
         ("Nivel de resistencia", resumen["modo_resistencia"]),
         ("Cantidad de repeticiones", str(flex_obj + ext_obj)),
-        ("Flexiones y/o extensiones logradas", " ".join(partes_resumen)),
+        (f"{etq['pos_pl']} y/o {etq['neg_pl'].lower()} logradas", " ".join(partes_resumen)),
     ]
 
     repeticiones = []
     logros = []
     niveles = []
     for numero, rep in enumerate(repeticiones_bd, start=1):
-        movimiento = "Flexión" if rep["tipo_movimiento"] == "flexion" else "Extensión"
+        movimiento = etq["pos"] if rep["tipo_movimiento"] == "flexion" else etq["neg"]
         if rep["completitud"] is None:  # sesiones anteriores a guardar la completitud
             repeticiones.append({
                 "numero": numero, "movimiento": movimiento, "completitud": None,
@@ -232,8 +251,12 @@ def preparar_datos(sesion_id):
         "nivel_general": nivel_logro_general(logros),
         "muestras": muestras,
         "articulacion": resumen["articulacion"],
-        # Tobillo: ángulo de inversión-eversión (Wire3), solo seguimiento.
-        "seguimiento_inv_ev": any(m.get("angulo_inv_ev") is not None for m in muestras),
+        "ejercicio": ejercicio,  # tobillo: 'PLA-DOR' o 'INV-EV'; None en la rodilla
+        "etiquetas": etq,
+        # Tobillo con PLA-DOR: ángulo de inversión-eversión (Wire3), solo seguimiento. Con INV-EV esa
+        # medición es el ejercicio mismo y ya va en la gráfica principal, así que no se repite.
+        "seguimiento_inv_ev": (ejercicio != "INV-EV"
+                               and any(m.get("angulo_inv_ev") is not None for m in muestras)),
     }
 
 
@@ -242,6 +265,8 @@ def preparar_datos_crudos(sesion_id):
     Datos en crudo de la sesión, listos para el Excel y para el JSON (que se sube a Adafruit IO):
     fecha, paciente, articulación, nivel de resistencia, cantidad de flexiones y de extensiones,
     repeticiones completadas y muestras del ángulo. No incluye el ángulo objetivo.
+    modo_ejercicio ("PLA-DOR" / "INV-EV" en el tobillo) y movimientos (qué es lo positivo y lo negativo) dicen
+    qué ejercicio fue; con INV-EV, angulo_grados es la inversión-eversión y no hay serie de seguimiento aparte.
 
     Las muestras van en listas paralelas: tiempo_s (segundos desde el inicio de la sesión),
     angulo_grados (con signo respecto a la referencia: positivo = flexión, negativo = extensión) y
@@ -262,23 +287,24 @@ def preparar_datos_crudos(sesion_id):
     flex_ok = resumen["flexiones_completadas"] or 0
     ext_ok = resumen["extensiones_completadas"] or 0
 
-    ejercicio_de = {}  # n.º de repetición -> 'flexion' / 'extension' (a partir de las propias muestras)
+    modo = db.normalizar_ejercicio(resumen["articulacion"], resumen.get("ejercicio"))  # tobillo: PLA-DOR / INV-EV
+    etq = db.get_exercise_labels(resumen["articulacion"], modo)
+    clave_de = {"flexion": etq["pos_clave"], "extension": etq["neg_clave"]}  # lo guardado -> nombre real
+
+    ejercicio_de = {}  # n.º de repetición -> 'flexion' / 'extension' ('inversion' / 'eversion' en INV-EV)
     for m in muestras:
         if m["repeticion"] is not None:
-            ejercicio_de[m["repeticion"]] = m["tipo_movimiento"]
+            ejercicio_de[m["repeticion"]] = clave_de.get(m["tipo_movimiento"], m["tipo_movimiento"])
 
-    es_tobillo = resumen["articulacion"] == "Tobillo"
     inv_ev = [m.get("angulo_inv_ev") for m in muestras]
     tiene_inv_ev = any(v is not None for v in inv_ev)
-    angulos = {"angulo_grados": (
-        "plantiflexión-dorsiflexión (+ dorsiflexión, - plantiflexión); es el ángulo del ejercicio guiado"
-        if es_tobillo else "flexión-extensión (+ flexión, - extensión)")}
+    angulos = {"angulo_grados": etq["angulo"]}
     if tiene_inv_ev:
         angulos["angulo_inv_ev_grados"] = (
             "inversión-eversión (+ inversión, - eversión); medición de seguimiento, sin objetivo ni nivel de logro")
 
     datos_crudos = {
-        "version": 2,
+        "version": 3,
         "sesion_id": sesion_id,
         "fecha": resumen["fecha_inicio"],
         "paciente": {
@@ -288,6 +314,8 @@ def preparar_datos_crudos(sesion_id):
             "apellidos": paciente.get("apellidos") or "",
         },
         "articulacion": resumen["articulacion"],
+        "modo_ejercicio": modo,  # tobillo: "PLA-DOR" o "INV-EV"; null en la rodilla
+        "movimientos": {"positivo": etq["pos_clave"], "negativo": etq["neg_clave"]},
         "nivel_resistencia": resumen["modo_resistencia"],
         "flexiones_objetivo": resumen["flexiones_objetivo"],
         "extensiones_objetivo": resumen["extensiones_objetivo"],
@@ -303,7 +331,11 @@ def preparar_datos_crudos(sesion_id):
             "repeticion": [m["repeticion"] for m in muestras],
         },
     }
-    if tiene_inv_ev:  # solo el tobillo: Wire3, inversión-eversión
+    if modo == "INV-EV":
+        datos_crudos["nota_movimientos"] = (
+            "Ejercicio INV-EV: los campos flexiones_* son las inversiones y los campos extensiones_* son las "
+            "eversiones; angulo_grados es la inversión-eversión (positivo = inversión).")
+    if tiene_inv_ev:  # solo el tobillo con PLA-DOR: Wire3, inversión-eversión (seguimiento)
         datos_crudos["muestras"]["angulo_inv_ev_grados"] = [None if v is None else round(v, 3) for v in inv_ev]
     return datos_crudos
 
@@ -322,7 +354,7 @@ def _resolver_base(sesion_id, carpeta, base):
         raise ValueError(f"La sesión {sesion_id} no existe.")
     paciente = db.get_user_by_id(resumen["usuario_id"])
     os.makedirs(carpeta, exist_ok=True)
-    return ruta_base_informe(paciente, resumen["articulacion"], resumen["fecha_inicio"], carpeta)
+    return ruta_base_informe(paciente, _nombre_articulacion(resumen), resumen["fecha_inicio"], carpeta)
 
 
 def generar_informe(sesion_id, carpeta=CARPETA_INFORMES, base=None):
@@ -397,6 +429,10 @@ def _construir_excel(ruta, datos):
     except (TypeError, ValueError):
         fecha = datos["fecha"]
 
+    modo = datos.get("modo_ejercicio")  # tobillo: PLA-DOR / INV-EV
+    etq = db.get_exercise_labels(datos["articulacion"], modo)
+    es_inv_ev = modo == "INV-EV"
+
     libro = Workbook()
 
     # --- Hoja "Sesión": datos generales + notas ---
@@ -409,11 +445,15 @@ def _construir_excel(ruta, datos):
         ("Paciente (apellidos y nombre)", nombre),
         ("Usuario", paciente["usuario"]),
         ("Articulación", datos["articulacion"]),
+    ]
+    if modo:
+        filas.append(("Ejercicio", etq["ejercicio"]))
+    filas += [
         ("Nivel de resistencia", datos["nivel_resistencia"]),
-        ("Cantidad de flexiones", datos["flexiones_objetivo"]),
-        ("Cantidad de extensiones", datos["extensiones_objetivo"]),
-        ("Flexiones completadas", datos["flexiones_completadas"]),
-        ("Extensiones completadas", datos["extensiones_completadas"]),
+        (f"Cantidad de {etq['pos_pl'].lower()}", datos["flexiones_objetivo"]),
+        (f"Cantidad de {etq['neg_pl'].lower()}", datos["extensiones_objetivo"]),
+        (f"{etq['pos_pl']} completadas", datos["flexiones_completadas"]),
+        (f"{etq['neg_pl']} completadas", datos["extensiones_completadas"]),
         ("Repeticiones completadas", datos["repeticiones_completadas"]),
         ("Duración (s)", datos["duracion_segundos"]),
     ]
@@ -426,16 +466,20 @@ def _construir_excel(ruta, datos):
     notas_fila = hoja.max_row
     notas = [
         "Valores tal como se registraron en la sesión; en esta hoja no se calculó nada.",
-        "La cantidad de flexiones y de extensiones es la que se configuró para la sesión.",
+        f"La cantidad de {etq['pos_pl'].lower()} y de {etq['neg_pl'].lower()} es la que se configuró para la sesión.",
         f"Una repetición se cuenta como completada si su completitud es de {UMBRAL_COMPLETA:.2f} o más.",
         "Hoja Muestras: tiempo en segundos desde el inicio de la sesión (después del conteo inicial).",
-        "Ángulo en grados respecto a la posición de referencia: positivo = flexión, negativo = extensión.",
+        f"Ángulo en grados respecto a la posición de referencia: positivo = {etq['pos'].lower()}, "
+        f"negativo = {etq['neg'].lower()}.",
         "Repetición y Ejercicio indican a qué repetición pertenece cada muestra; el reposo del inicio de cada",
         "repetición cuenta dentro de ella. Quedan vacías en sesiones registradas antes de esta función.",
     ]
     tiene_inv_ev = "angulo_inv_ev_grados" in datos["muestras"]
     es_tobillo = datos["articulacion"] == "Tobillo"
-    if es_tobillo:
+    if es_inv_ev:
+        notas.append("Tobillo, ejercicio inversión-eversión: el ángulo es el del ejercicio guiado (positivo = inversión, "
+                     "negativo = eversión) y corresponde a inversión y eversión en Repetición y Ejercicio.")
+    elif es_tobillo:
         notas.append("Tobillo: el ángulo plantiflexión-dorsiflexión es el del ejercicio guiado (positivo = dorsiflexión, "
                      "negativo = plantiflexión) y corresponde a flexión y extensión en Repetición y Ejercicio.")
     if tiene_inv_ev:
@@ -449,12 +493,17 @@ def _construir_excel(ruta, datos):
 
     # --- Hoja "Muestras": una fila por muestra ---
     muestras = libro.create_sheet("Muestras")
-    columnas = ["Tiempo (s)", "Ángulo plantiflexión-dorsiflexión (°)" if es_tobillo else "Ángulo (°)",
-                "Repetición", "Ejercicio"]
+    if es_inv_ev:
+        nombre_angulo = "Ángulo inversión-eversión (°)"
+    elif es_tobillo:
+        nombre_angulo = "Ángulo plantiflexión-dorsiflexión (°)"
+    else:
+        nombre_angulo = "Ángulo (°)"
+    columnas = ["Tiempo (s)", nombre_angulo, "Repetición", "Ejercicio"]
     if tiene_inv_ev:
         columnas.append("Ángulo inversión-eversión (°)")
     muestras.append(columnas)
-    nombre_ejercicio = {"flexion": "Flexión", "extension": "Extensión"}
+    nombre_ejercicio = {"flexion": "Flexión", "extension": "Extensión", "inversion": "Inversión", "eversion": "Eversión"}
     ejercicio_de = {r["numero"]: nombre_ejercicio.get(r["ejercicio"]) for r in datos["repeticiones"]}
     inv_ev = datos["muestras"].get("angulo_inv_ev_grados")
     for i, (tiempo, angulo, repeticion) in enumerate(zip(datos["muestras"]["tiempo_s"], datos["muestras"]["angulo_grados"],
@@ -543,11 +592,19 @@ def _construir_pdf(ruta, datos):
 
     # 3) Gráfica de la sesión
     es_tobillo = datos["articulacion"] == "Tobillo"
-    titulo_grafica = "Gráfica de la sesión (plantiflexión-dorsiflexión)" if es_tobillo else "Gráfica de la sesión"
+    es_inv_ev = datos["ejercicio"] == "INV-EV"
+    if es_inv_ev:
+        titulo_grafica = "Gráfica de la sesión (inversión-eversión)"
+    elif es_tobillo:
+        titulo_grafica = "Gráfica de la sesión (plantiflexión-dorsiflexión)"
+    else:
+        titulo_grafica = "Gráfica de la sesión"
     historia.append(Paragraph(titulo_grafica, estilos["seccion"]))
     tamano = (8, 3.4)
     if datos["muestras"]:
-        figura = construir_figura_movimiento(datos["muestras"], tamano=tamano)
+        # INV-EV: la gráfica principal es la de inversión-eversión (con su camino guiado); no se agrega otra.
+        figura = construir_figura_movimiento(datos["muestras"], tamano=tamano,
+                                             etiquetas=etiquetas_para_ejercicio(datos["ejercicio"]))
         imagen_png = io.BytesIO()
         figura.savefig(imagen_png, format="png", dpi=200)
         imagen_png.seek(0)
@@ -579,7 +636,9 @@ def _construir_pdf(ruta, datos):
         "(burbujas recolectadas). Con 60 % o más la repetición es completa y su nivel de logro es alto "
         "(100 %). De 40 % a menos de 60 % es incompleta con nivel de logro medio (50 %). Con menos de "
         "40 % es incompleta con nivel de logro bajo (0 %)."
-        + (" Los niveles de logro corresponden a la plantiflexión-dorsiflexión, el movimiento que guía el juego."
+        + (" Los niveles de logro corresponden a la inversión-eversión, el movimiento que guía el juego."
+           if es_inv_ev else
+           " Los niveles de logro corresponden a la plantiflexión-dorsiflexión, el movimiento que guía el juego."
            if es_tobillo else ""), estilos["nota"]))
     historia.append(Spacer(1, 8))
 
