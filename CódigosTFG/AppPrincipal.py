@@ -6,7 +6,10 @@ Interfaz gráfica principal de la aplicación de rehabilitación.
 Flujo actual:
 1. Pantalla de Login / Registro
 2. Si el usuario es de tipo "final" -> pantalla de configuración de sesión
-   de rehabilitación (articulación, modo de resistencia, repeticiones)
+   de rehabilitación (articulación, modo de resistencia, repeticiones). Si la
+   articulación es el tobillo, también se elige el ejercicio: plantiflexión y
+   dorsiflexión (PLA-DOR) o inversión y eversión (INV-EV); en INV-EV las
+   repeticiones son inversiones y eversiones.
 3. Si el usuario es de tipo "medico" -> pantalla de bienvenida temporal
    (se desarrollará después)
 
@@ -15,15 +18,6 @@ lanza el juego (juego.py). Es el juego quien se comunica con el
 microcontrolador: envía la señal de inicio con el nivel de resistencia,
 recibe el ángulo en tiempo real y envía la señal de fin al terminar.
 
-Diseño visual:
-- Ventana en tamaño completo de pantalla, pero SIN ocultar la barra de
-  título (se puede minimizar, restaurar y cerrar normalmente).
-- Paleta clínica: fondo gris-azulado claro, tarjetas blancas, acento
-  verde-azulado en botones.
-- Tipografía tipo "Optima"; si no está instalada en el sistema, se usa
-  automáticamente la mejor alternativa disponible (Gill Sans, Century
-  Gothic, Segoe UI, etc.).
-- Formularios centrados en tarjetas, con letra más grande.
 """
 
 import os
@@ -45,7 +39,7 @@ try:
     matplotlib.use("TkAgg")
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-    from graficos import construir_figura_movimiento  # gráfica compartida con el informe
+    from graficos import construir_figura_movimiento, etiquetas_para_ejercicio  # gráfica compartida con el informe
     MATPLOTLIB_DISPONIBLE = True
 except ImportError:
     MATPLOTLIB_DISPONIBLE = False
@@ -76,7 +70,14 @@ FONT_PREFERENCES = [
 # ---------------------------------------------------------------------------
 
 ARTICULACIONES = ["Rodilla", "Tobillo"]
+# Ejercicios del tobillo: texto que ve la persona -> valor que se guarda en la base de datos y se pasa al juego.
+EJERCICIOS_TOBILLO = {
+    "Plantiflexión y dorsiflexión (PLA-DOR)": "PLA-DOR",
+    "Inversión y eversión (INV-EV)": "INV-EV",
+}
 MODOS_RESISTENCIA = list(mc.NIVELES_RESISTENCIA)  # "Sin resistencia", "Bajo", "Medio", "Alto"
+# Único modo de resistencia disponible en el ejercicio INV-EV del tobillo (el de nivel 0).
+MODO_SIN_RESISTENCIA = next(modo for modo, nivel in mc.NIVELES_RESISTENCIA.items() if nivel == 0)
 
 
 class RehabApp(tk.Tk):
@@ -380,32 +381,53 @@ class RehabConfigScreen(ttk.Frame):
 
         ttk.Label(card, text="Articulación a rehabilitar", style="Card.TLabel").pack(anchor="w")
         self.articulacion_var = tk.StringVar(value=ARTICULACIONES[0])
-        ttk.Combobox(
+        self.articulacion_combo = ttk.Combobox(
             card, textvariable=self.articulacion_var, values=ARTICULACIONES,
             state="readonly", width=33, style="App.TCombobox", font=controller.font(13)
-        ).pack(pady=(4, 18), ipady=4)
+        )
+        self.articulacion_combo.pack(pady=(4, 18), ipady=4)
+        self.articulacion_combo.bind("<<ComboboxSelected>>", self._on_articulacion_cambiada)
+
+        # Solo con el tobillo: ejercicio PLA-DOR o INV-EV. Se muestra al elegir "Tobillo".
+        self.frame_ejercicio = ttk.Frame(card, style="Card.TFrame")
+        ttk.Label(self.frame_ejercicio, text="Ejercicio del tobillo", style="Card.TLabel").pack(anchor="w")
+        self.ejercicio_var = tk.StringVar(value=list(EJERCICIOS_TOBILLO)[0])
+        self.ejercicio_combo = ttk.Combobox(
+            self.frame_ejercicio, textvariable=self.ejercicio_var, values=list(EJERCICIOS_TOBILLO),
+            state="readonly", width=33, style="App.TCombobox", font=controller.font(13)
+        )
+        self.ejercicio_combo.pack(pady=(4, 18), ipady=4)
+        self.ejercicio_combo.bind("<<ComboboxSelected>>", self._on_ejercicio_cambiado)
 
         ttk.Label(card, text="Modo de resistencia", style="Card.TLabel").pack(anchor="w")
         self.modo_resistencia_var = tk.StringVar(value=MODOS_RESISTENCIA[0])
-        ttk.Combobox(
+        self.resistencia_combo = ttk.Combobox(
             card, textvariable=self.modo_resistencia_var, values=MODOS_RESISTENCIA,
             state="readonly", width=33, style="App.TCombobox", font=controller.font(13)
-        ).pack(pady=(4, 18), ipady=4)
-
-        ttk.Label(
-            card, text="Indica cuántas flexiones y cuántas extensiones quieres realizar.\n"
-                       "Puedes dejar una en 0 si solo quieres trabajar la otra.",
+        )
+        self.resistencia_combo.pack(pady=(4, 18), ipady=4)
+        # Aviso que se muestra solo cuando la resistencia está bloqueada (INV-EV).
+        self.nota_resistencia = ttk.Label(
+            card, text="En inversión y eversión solo está disponible «Sin resistencia».",
             style="Subtitle.TLabel", justify="left"
+        )
+
+        # Los textos de las repeticiones cambian según la articulación y el ejercicio (ver _actualizar_textos_movimientos).
+        self.texto_indicacion_var = tk.StringVar()
+        self.texto_positivo_var = tk.StringVar()
+        self.texto_negativo_var = tk.StringVar()
+        ttk.Label(
+            card, textvariable=self.texto_indicacion_var, style="Subtitle.TLabel", justify="left"
         ).pack(anchor="w", pady=(0, 14))
 
-        ttk.Label(card, text="Cantidad de flexiones", style="Card.TLabel").pack(anchor="w")
+        ttk.Label(card, textvariable=self.texto_positivo_var, style="Card.TLabel").pack(anchor="w")
         self.flexiones_var = tk.StringVar(value="10")
         ttk.Spinbox(
             card, from_=0, to=100, textvariable=self.flexiones_var,
             width=31, style="App.TSpinbox", font=controller.font(13)
         ).pack(pady=(4, 18), ipady=4)
 
-        ttk.Label(card, text="Cantidad de extensiones", style="Card.TLabel").pack(anchor="w")
+        ttk.Label(card, textvariable=self.texto_negativo_var, style="Card.TLabel").pack(anchor="w")
         self.extensiones_var = tk.StringVar(value="10")
         ttk.Spinbox(
             card, from_=0, to=100, textvariable=self.extensiones_var,
@@ -421,9 +443,56 @@ class RehabConfigScreen(ttk.Frame):
             card, text="Cerrar sesión", style="Secondary.TButton", command=controller.logout
         ).pack(pady=(16, 0))
 
+        self._on_articulacion_cambiada()
+
+    def _ejercicio_elegido(self):
+        """'PLA-DOR' o 'INV-EV' si la articulación es el tobillo; None con la rodilla."""
+        if self.articulacion_var.get() != "Tobillo":
+            return None
+        return EJERCICIOS_TOBILLO[self.ejercicio_var.get()]
+
+    def _on_articulacion_cambiada(self, _evento=None):
+        """Muestra el selector de ejercicio solo con el tobillo y actualiza los textos y la resistencia."""
+        if self.articulacion_var.get() == "Tobillo":
+            self.frame_ejercicio.pack(fill="x", after=self.articulacion_combo)
+        else:
+            self.frame_ejercicio.pack_forget()
+        self._actualizar_textos_movimientos()
+        self._actualizar_resistencia()
+
+    def _on_ejercicio_cambiado(self, _evento=None):
+        self._actualizar_textos_movimientos()
+        self._actualizar_resistencia()
+
+    def _actualizar_resistencia(self):
+        """
+        En el ejercicio INV-EV solo se permite "Sin resistencia": el selector queda fijo en ese modo y
+        deshabilitado. En los demás casos se puede elegir cualquier modo.
+        """
+        if self._ejercicio_elegido() == "INV-EV":
+            self.modo_resistencia_var.set(MODO_SIN_RESISTENCIA)
+            self.resistencia_combo.configure(state="disabled")
+            self.nota_resistencia.pack(anchor="w", pady=(0, 14), after=self.resistencia_combo)
+        else:
+            self.resistencia_combo.configure(state="readonly")
+            self.nota_resistencia.pack_forget()
+
+    def _actualizar_textos_movimientos(self):
+        """Nombres de los dos movimientos según la articulación y el ejercicio (flexión/extensión o inversión/eversión)."""
+        etq = db.get_exercise_labels(self.articulacion_var.get(), self._ejercicio_elegido())
+        self.texto_indicacion_var.set(
+            f"Indica cuántas {etq['pos_pl'].lower()} y cuántas {etq['neg_pl'].lower()} quieres realizar.\n"
+            "Puedes dejar una en 0 si solo quieres trabajar la otra.")
+        self.texto_positivo_var.set(f"Cantidad de {etq['pos_pl'].lower()}")
+        self.texto_negativo_var.set(f"Cantidad de {etq['neg_pl'].lower()}")
+
     def _iniciar_sesion(self):
         articulacion = self.articulacion_var.get()
+        ejercicio = self._ejercicio_elegido()  # tobillo: 'PLA-DOR' o 'INV-EV'; rodilla: None
+        etq = db.get_exercise_labels(articulacion, ejercicio)
         modo_resistencia = self.modo_resistencia_var.get()
+        if ejercicio == "INV-EV":
+            modo_resistencia = MODO_SIN_RESISTENCIA  # INV-EV solo admite "Sin resistencia", pase lo que pase en el selector
 
         try:
             flexiones_objetivo = int(self.flexiones_var.get())
@@ -438,7 +507,7 @@ class RehabConfigScreen(ttk.Frame):
             messagebox.showwarning(
                 "Faltan datos",
                 "Debes ingresar un valor mayor a 0 en al menos uno de los dos campos "
-                "(flexiones o extensiones)."
+                f"({etq['pos_pl'].lower()} o {etq['neg_pl'].lower()})."
             )
             return
 
@@ -450,7 +519,9 @@ class RehabConfigScreen(ttk.Frame):
         # conexión con el microcontrolador, envía la señal de inicio (con el
         # nivel de resistencia), registra cada repetición (db.save_repetition),
         # envía la señal de fin y guarda el resumen (db.finalize_session).
-        sesion_id = db.create_session(user_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo)
+        # En INV-EV, "flexiones" son las inversiones y "extensiones" las eversiones (ver db_manager).
+        sesion_id = db.create_session(user_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo,
+                                      ejercicio=ejercicio)
 
         ruta_juego = os.path.join(os.path.dirname(os.path.abspath(__file__)), "juego.py")
         comando = [
@@ -463,6 +534,8 @@ class RehabConfigScreen(ttk.Frame):
             "--extensiones-objetivo", str(extensiones_objetivo),
             "--puerto", puerto,
         ]
+        if ejercicio:  # solo el tobillo: el juego se lo envía al microcontrolador como tercera señal
+            comando += ["--ejercicio", ejercicio]
         try:
             subprocess.Popen(comando)
         except Exception as e:
@@ -530,16 +603,18 @@ class MedicoHomeScreen(ttk.Frame):
         columnas = ("fecha", "articulacion", "modo", "flexiones", "extensiones", "pct_flexion", "pct_extension", "duracion", "estado")
         encabezados = {
             "fecha": "Fecha", "articulacion": "Articulación", "modo": "Modo",
-            "flexiones": "Flexiones", "extensiones": "Extensiones",
-            "pct_flexion": "% Flexión", "pct_extension": "% Extensión",
+            # En el tobillo con INV-EV, la primera columna de cada par son inversiones y la segunda eversiones.
+            "flexiones": "Flex. / Inv.", "extensiones": "Ext. / Ev.",
+            "pct_flexion": "% Flex. / Inv.", "pct_extension": "% Ext. / Ev.",
             "duracion": "Duración (s)", "estado": "Estado"
         }
         self.sessions_tree = ttk.Treeview(
             sesiones_card, columns=columnas, show="headings", height=7, selectmode="browse"
         )
+        anchos = {"articulacion": 150, "pct_flexion": 120, "pct_extension": 120}
         for col in columnas:
             self.sessions_tree.heading(col, text=encabezados[col])
-            self.sessions_tree.column(col, width=110, anchor="center")
+            self.sessions_tree.column(col, width=anchos.get(col, 110), anchor="center")
         self.sessions_tree.pack(fill="x")
         self.sessions_tree.bind("<<TreeviewSelect>>", self._on_session_selected)
 
@@ -593,9 +668,11 @@ class MedicoHomeScreen(ttk.Frame):
             pct_flex = f"{s['puntuacion_flexion']:.0f}%" if s["puntuacion_flexion"] is not None else "-"
             pct_ext = f"{s['puntuacion_extension']:.0f}%" if s["puntuacion_extension"] is not None else "-"
 
+            ejercicio = db.normalizar_ejercicio(s["articulacion"], s.get("ejercicio"))
+            nombre_articulacion = s["articulacion"] if ejercicio is None else f"{s['articulacion']} ({ejercicio})"
             item_id = self.sessions_tree.insert("", "end", values=(
                 s["fecha_inicio"].replace("T", " "),
-                s["articulacion"],
+                nombre_articulacion,
                 s["modo_resistencia"],
                 f"{flex_comp}/{s['flexiones_objetivo']}",
                 f"{ext_comp}/{s['extensiones_objetivo']}",
@@ -638,9 +715,12 @@ class MedicoHomeScreen(ttk.Frame):
         pct_ext = f"{resumen['puntuacion_extension']:.0f}%" if resumen["puntuacion_extension"] is not None else "-"
         duracion = resumen["duracion_segundos"] if resumen["duracion_segundos"] is not None else "-"
 
+        ejercicio = db.normalizar_ejercicio(resumen["articulacion"], resumen.get("ejercicio"))
+        etq = db.get_exercise_labels(resumen["articulacion"], ejercicio)
         info_texto = (
-            f"Flexiones: {flex_comp}/{resumen['flexiones_objetivo']} ({pct_flex})    "
-            f"Extensiones: {ext_comp}/{resumen['extensiones_objetivo']} ({pct_ext})    "
+            (f"Ejercicio: {etq['ejercicio']}    " if ejercicio else "")
+            + f"{etq['pos_pl']}: {flex_comp}/{resumen['flexiones_objetivo']} ({pct_flex})    "
+            f"{etq['neg_pl']}: {ext_comp}/{resumen['extensiones_objetivo']} ({pct_ext})    "
             f"Duración: {duracion} s    Estado: {resumen['estado']}"
         )
         ttk.Label(info_frame, text=info_texto, style="Card.TLabel").pack(anchor="w")
@@ -674,10 +754,10 @@ class MedicoHomeScreen(ttk.Frame):
 
         if MATPLOTLIB_DISPONIBLE:
             if muestras:
-                self._draw_chart_movimiento(muestras)
+                self._draw_chart_movimiento(muestras, ejercicio)
             else:
                 # Sesiones grabadas antes de guardar muestras: solo hay datos por repetición.
-                self._draw_chart_repeticiones(repeticiones)
+                self._draw_chart_repeticiones(repeticiones, etq)
         else:
             ttk.Label(
                 self.detail_content,
@@ -720,20 +800,24 @@ class MedicoHomeScreen(ttk.Frame):
                     "python almacenamiento_remoto.py --pendientes")
         return "Adafruit IO: sin enviar"
 
-    def _draw_chart_movimiento(self, muestras):
-        """Gráfica del movimiento real (flexión y extensión juntas) a lo largo de la sesión."""
-        fig = construir_figura_movimiento(muestras)
+    def _draw_chart_movimiento(self, muestras, ejercicio=None):
+        """
+        Gráfica del movimiento real (flexión y extensión juntas, o inversión y eversión en el ejercicio
+        INV-EV del tobillo) a lo largo de la sesión.
+        """
+        fig = construir_figura_movimiento(muestras, etiquetas=etiquetas_para_ejercicio(ejercicio))
         canvas = FigureCanvasTkAgg(fig, master=self.detail_content)
         canvas.draw()
         canvas.get_tk_widget().pack(fill="both", expand=True)
 
-    def _draw_chart_repeticiones(self, repeticiones):
+    def _draw_chart_repeticiones(self, repeticiones, etq=None):
         """
         Respaldo para sesiones sin muestras: ángulo máx. por repetición.
         Flexión y extensión se grafican como series independientes, cada una
         con su propia numeración de repetición (una sesión puede tener solo
         una de las dos, o ambas con cantidades distintas).
         """
+        etq = etq or db.get_exercise_labels("Rodilla")
         flexion = [r for r in repeticiones if r["tipo_movimiento"] == "flexion"]
         extension = [r for r in repeticiones if r["tipo_movimiento"] == "extension"]
 
@@ -746,13 +830,13 @@ class MedicoHomeScreen(ttk.Frame):
             ax.plot(
                 [r["numero_repeticion"] for r in flexion],
                 [r["angulo_max"] for r in flexion],
-                marker="o", label="Flexión máx.", color=ACCENT_COLOR
+                marker="o", label=f"{etq['pos']} máx.", color=ACCENT_COLOR
             )
         if extension:
             ax.plot(
                 [r["numero_repeticion"] for r in extension],
                 [r["angulo_max"] for r in extension],
-                marker="o", label="Extensión máx.", color="#B5651D"
+                marker="o", label=f"{etq['neg']} máx.", color="#B5651D"
             )
 
         ax.set_xlabel("N.º de repetición (por tipo)")
