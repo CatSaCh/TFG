@@ -12,6 +12,17 @@ Maneja todo lo relacionado a la base de datos:
                                  ángulo recibidas durante la sesión (en bloque)
     4. finalize_session()    -> se llama cuando el juego termina, con el resumen final
 
+Nota de diseño - dos ejercicios del tobillo:
+El tobillo tiene dos ejercicios, que se eligen al configurar la sesión y se guardan en la columna
+sesiones_rehabilitacion.ejercicio:
+  - 'PLA-DOR': plantiflexión-dorsiflexión (el movimiento "positivo" es la flexión/dorsiflexión).
+  - 'INV-EV':  inversión-eversión (el movimiento "positivo" es la inversión, el "negativo" la eversión).
+En la rodilla ejercicio es NULL. Las sesiones de tobillo anteriores a esta columna también son NULL y
+se tratan como 'PLA-DOR' (normalizar_ejercicio). Para no tocar las restricciones CHECK de las tablas, una
+sesión INV-EV usa los mismos campos de flexión/extensión: 'flexion' = inversión y 'extension' = eversión
+(tipo_movimiento, *_objetivo, *_completadas, puntuacion_*, y el signo del ángulo: + inversión, - eversión).
+get_exercise_labels() da los nombres que se deben mostrar en cada caso.
+
 Nota de diseño - flexión y extensión como movimientos independientes:
 Una sesión puede configurarse para trabajar SOLO flexiones, SOLO extensiones,
 o ambas (con cantidades distintas para cada una). Por eso:
@@ -41,6 +52,10 @@ import hashlib
 from datetime import datetime
 
 DB_NAME = "rehab_app.db"
+
+# Ejercicios del tobillo (valores que se guardan en sesiones_rehabilitacion.ejercicio).
+EJERCICIOS_TOBILLO = ("PLA-DOR", "INV-EV")
+EJERCICIO_TOBILLO_POR_DEFECTO = "PLA-DOR"  # también el de las sesiones de tobillo anteriores a esta columna
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +90,7 @@ def _migrar_esquema(cursor):
     _agregar_columna_si_falta(cursor, "muestras_sesion", "repeticion", "INTEGER")
     _agregar_columna_si_falta(cursor, "muestras_sesion", "tipo_movimiento", "TEXT")
     _agregar_columna_si_falta(cursor, "muestras_sesion", "angulo_inv_ev", "REAL")
+    _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "ejercicio", "TEXT")
 
 
 def init_db():
@@ -105,6 +121,7 @@ def init_db():
 
             -- Configuración inicial (definida por el usuario antes de iniciar)
             articulacion TEXT NOT NULL CHECK (articulacion IN ('Rodilla', 'Tobillo')),
+            ejercicio TEXT,             -- solo tobillo: 'PLA-DOR' o 'INV-EV' (NULL en la rodilla y en sesiones antiguas)
             modo_resistencia TEXT NOT NULL,
             flexiones_objetivo INTEGER NOT NULL DEFAULT 0,
             extensiones_objetivo INTEGER NOT NULL DEFAULT 0,
@@ -180,6 +197,61 @@ def init_db():
 def _hash_password(password: str) -> str:
     """Hash simple de contraseña. Se puede reemplazar por bcrypt/argon2 después."""
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Ejercicio de la sesión (tobillo: PLA-DOR o INV-EV) y nombres de los movimientos
+# ---------------------------------------------------------------------------
+
+def normalizar_ejercicio(articulacion, ejercicio=None):
+    """
+    Ejercicio de una sesión: None para la rodilla; para el tobillo, 'PLA-DOR' o 'INV-EV' (si no hay dato,
+    como en las sesiones anteriores, 'PLA-DOR'). Lanza ValueError si el ejercicio no es válido.
+    """
+    if articulacion != "Tobillo":
+        return None
+    if ejercicio in (None, ""):
+        return EJERCICIO_TOBILLO_POR_DEFECTO
+    if ejercicio not in EJERCICIOS_TOBILLO:
+        raise ValueError(f"Ejercicio de tobillo inválido: {ejercicio!r}. Debe ser uno de {EJERCICIOS_TOBILLO}.")
+    return ejercicio
+
+
+def get_exercise_labels(articulacion, ejercicio=None):
+    """
+    Nombres con los que se muestran los dos movimientos de una sesión (interfaz, juego, informes).
+    Internamente el movimiento "positivo" se guarda como 'flexion' y el "negativo" como 'extension'; en
+    INV-EV son la inversión y la eversión.
+
+    Devuelve un dict con:
+        ejercicio: nombre del ejercicio completo.
+        pos / neg: nombre de cada movimiento en singular ("Flexión", "Extensión", "Inversión", "Eversión").
+        pos_pl / neg_pl: en plural ("Flexiones", ...).
+        pos_clave / neg_clave: valor sin tilde para los datos en crudo ("flexion", "inversion", ...).
+        angulo: cómo se describe el ángulo (con su signo) en los datos en crudo.
+    """
+    ejercicio = normalizar_ejercicio(articulacion, ejercicio)
+    if ejercicio == "INV-EV":
+        return {
+            "ejercicio": "Inversión-eversión",
+            "pos": "Inversión", "neg": "Eversión", "pos_pl": "Inversiones", "neg_pl": "Eversiones",
+            "pos_clave": "inversion", "neg_clave": "eversion",
+            "angulo": "inversión-eversión (+ inversión, - eversión); es el ángulo del ejercicio guiado",
+        }
+    if ejercicio == "PLA-DOR":
+        # Para mostrar "Dorsiflexión / Plantiflexión" en lugar de "Flexión / Extensión" basta cambiar estos nombres.
+        return {
+            "ejercicio": "Plantiflexión-dorsiflexión",
+            "pos": "Flexión", "neg": "Extensión", "pos_pl": "Flexiones", "neg_pl": "Extensiones",
+            "pos_clave": "flexion", "neg_clave": "extension",
+            "angulo": "plantiflexión-dorsiflexión (+ dorsiflexión, - plantiflexión); es el ángulo del ejercicio guiado",
+        }
+    return {
+        "ejercicio": "Flexión-extensión",
+        "pos": "Flexión", "neg": "Extensión", "pos_pl": "Flexiones", "neg_pl": "Extensiones",
+        "pos_clave": "flexion", "neg_clave": "extension",
+        "angulo": "flexión-extensión (+ flexión, - extensión)",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -272,24 +344,30 @@ def get_all_users(tipo_usuario=None):
 # Sesiones de rehabilitación — ciclo de vida
 # ---------------------------------------------------------------------------
 
-def create_session(usuario_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo):
+def create_session(usuario_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo,
+                   ejercicio=None):
     """
     PASO 1: se llama al configurar la sesión, ANTES de lanzar el juego.
+    ejercicio: solo para el tobillo, 'PLA-DOR' o 'INV-EV' (si no se indica, 'PLA-DOR'); se ignora en la
+    rodilla. En INV-EV, flexiones_objetivo son las inversiones y extensiones_objetivo las eversiones.
     flexiones_objetivo y extensiones_objetivo pueden ser 0, pero no ambas a
     la vez (la base de datos lo rechaza con un CHECK; valídalo también en
     la interfaz para dar un mensaje claro al usuario antes de llegar aquí).
     Devuelve el sesion_id, que se le pasa al juego para que sepa dónde
     registrar sus repeticiones (save_repetition) y su resumen final (finalize_session).
     """
+    ejercicio = normalizar_ejercicio(articulacion, ejercicio)  # valida; None en la rodilla
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO sesiones_rehabilitacion
-            (usuario_id, articulacion, modo_resistencia, flexiones_objetivo, extensiones_objetivo, estado, fecha_inicio)
-        VALUES (?, ?, ?, ?, ?, 'en_progreso', ?)
+            (usuario_id, articulacion, ejercicio, modo_resistencia, flexiones_objetivo, extensiones_objetivo,
+             estado, fecha_inicio)
+        VALUES (?, ?, ?, ?, ?, ?, 'en_progreso', ?)
     """, (
         usuario_id,
         articulacion,
+        ejercicio,
         modo_resistencia,
         flexiones_objetivo,
         extensiones_objetivo,
@@ -348,12 +426,14 @@ def save_samples(sesion_id, muestras):
         (tiempo_segundos, angulo, angulo_objetivo, repeticion, tipo_movimiento, angulo_inv_ev)
         tiempo_segundos: segundos desde el inicio de la sesión.
         angulo: ángulo del ejercicio guiado, con signo respecto a la referencia (+ flexión, - extensión;
-                en el tobillo es la plantiflexión-dorsiflexión).
+                en el tobillo es la plantiflexión-dorsiflexión en PLA-DOR y la inversión-eversión en
+                INV-EV, donde + inversión y - eversión).
         angulo_objetivo: ángulo que indicaba el camino guiado en ese instante (o None).
         repeticion: n.º de repetición (1, 2, 3...) a la que pertenece la muestra (o None).
         tipo_movimiento: 'flexion' o 'extension', el ejercicio de esa repetición (o None).
-        angulo_inv_ev: solo en el tobillo (Wire3), inversión-eversión con signo (+ inversión, - eversión);
-                es una medición de seguimiento, sin camino objetivo. None en la rodilla.
+        angulo_inv_ev: solo en el tobillo con el ejercicio PLA-DOR (Wire3), inversión-eversión con signo (+ inversión,
+                - eversión); es una medición de seguimiento, sin camino objetivo. None en la rodilla y en INV-EV
+                (donde esa medición ya es "angulo").
     Las tuplas más cortas (formatos anteriores, de 3 o 5 valores) también se aceptan.
     Devuelve la cantidad de muestras guardadas.
     """
