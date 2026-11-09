@@ -6,12 +6,14 @@ posición vertical sigue, en tiempo real, el ángulo real de la articulación
 (leído del microcontrolador). El juego traza un camino de burbujas que la
 persona debe recolectar moviéndose correctamente.
 
-- Extensión  -> el pez sube
-- Flexión    -> el pez baja
-(La gráfica del panel del médico usa la convención clínica, con la flexión
-arriba de la referencia. Para invertir el sentido del pez, en angulo_a_y
-cambia "proporcion" por "(1 - proporcion)"; el punto de partida de las
-sesiones de un solo movimiento se invierte con él.)
+- Rodilla: flexión -> el pez baja, extensión -> el pez sube
+- Tobillo, plantiflexión-dorsiflexión (PLA-DOR): flexión -> el pez sube, extensión -> el pez baja
+- Tobillo, inversión-eversión (INV-EV): inversión -> el pez (y el camino de burbujas) sube,
+  eversión -> baja. ROM de 25° de inversión y 18° de eversión.
+(El sentido vertical se define por articulación en FLEXION_ARRIBA, y el signo del sensor
+en SIGNO_ANGULO. La gráfica del panel del médico usa la convención clínica, con la flexión
+arriba de la referencia. Al invertir el sentido de una articulación, el punto de partida
+de las sesiones de un solo movimiento se invierte con él.)
 
 Mecánica (línea de tiempo programada):
 Cada repetición sigue un patrón de 4 fases con duración fija:
@@ -19,7 +21,9 @@ Cada repetición sigue un patrón de 4 fases con duración fija:
     2. Transición   (2 s)  -> burbujas trazan el camino de 0° al ángulo objetivo
     3. Mantener     (2 s)  -> burbujas se mantienen en el ángulo objetivo
     4. Retorno      (2 s)  -> burbujas trazan el camino de regreso a 0°
-Esto se repite para cada flexión/extensión configurada (intercaladas). Como
+Esto se repite para cada flexión/extensión configurada (intercaladas; en INV-EV, para cada
+inversión/eversión: la inversión es el movimiento "positivo", igual que la flexión, y la eversión el
+"negativo", igual que la extensión). Como
 el juego PROGRAMA de antemano exactamente la cantidad de ciclos pedidos, es
 imposible contar más repeticiones de las solicitadas.
 
@@ -31,7 +35,9 @@ calculado por separado para flexión y para extensión.
 Comunicación con el microcontrolador:
 Este archivo es quien se comunica con el microcontrolador. Al ejecutarse abre
 la conexión y envía la señal de INICIO junto con el nivel de resistencia
-seleccionado (0 = sin resistencia ... 3 = alto); a partir de ahí el
+seleccionado (0 = sin resistencia ... 3 = alto) y la articulación; con el tobillo envía además,
+como tercera señal, el ejercicio (PLA-DOR o INV-EV), que define qué ángulo guía el juego
+(Wire2 o Wire3). A partir de ahí el
 microcontrolador mide el ángulo y controla el torque de los motores, y el
 juego recibe el ángulo en tiempo real. Al terminar (o cancelar) envía la
 señal de FIN y cierra la conexión.
@@ -53,7 +59,8 @@ Pantalla y controles:
 El juego se abre en pantalla completa. La escena se dibuja en un lienzo lógico de alto ALTO
 (ANCHO se ajusta a la proporción del monitor para no dejar franjas negras) y se escala al
 monitor; los textos y la barra de progreso se dibujan directamente a la resolución real, para
-que se vean nítidos. Esc cancela la sesión y sale; F11 alterna pantalla completa/ventana.
+que se vean nítidos. Esc cancela la sesión y sale; F11 alterna pantalla completa/ventana; F3
+muestra el ciclo, el ángulo guía y el ángulo real (útil para verificar el signo del sensor).
 Arriba a la derecha hay una barra de progreso basada en el tiempo programado.
 
 Recursos gráficos (opcionales):
@@ -73,6 +80,12 @@ en un proceso aparte (almacenamiento_remoto.py).
 Se lanza como proceso aparte desde main.py. Ejemplo manual:
 
     python juego.py --sesion-id 1 --usuario-id 2 --articulacion Rodilla \\
+        --modo-resistencia Medio --flexiones-objetivo 5 \\
+        --extensiones-objetivo 5 --puerto ""
+
+Tobillo (--ejercicio PLA-DOR o INV-EV; en INV-EV, los objetivos son inversiones y eversiones):
+
+    python juego.py --sesion-id 1 --usuario-id 2 --articulacion Tobillo --ejercicio INV-EV \\
         --modo-resistencia Medio --flexiones-objetivo 5 \\
         --extensiones-objetivo 5 --puerto ""
 
@@ -121,7 +134,7 @@ DURACION_CONTEO = 3              # segundos de cuenta regresiva antes de empezar
 # Las burbujas se colocan a distancia constante a lo largo del camino que
 # dibujan en pantalla (no a intervalos de tiempo constantes): así se ven igual
 # de espaciadas en la transición, al mantener la posición y en el retorno.
-DISTANCIA_ENTRE_BURBUJAS = 45    # píxeles entre burbujas consecutivas (más chico = más burbujas)
+DISTANCIA_ENTRE_BURBUJAS = 40    # píxeles entre burbujas consecutivas (más chico = más burbujas)
 PASO_MUESTREO_CAMINO = 0.01      # segundos; resolución con la que se recorre el camino al colocarlas
 
 RADIO_PEZ = 22
@@ -143,7 +156,7 @@ CAPAS_FONDO = [
     ("Sinky_Sub_BG.png", 0.0),
     ("Sinky_Sub_Ruins_Whale.png", 0.2),
     ("Sinky_Sub_Cliffs.png", 0.3),
-    #("Sinky_Sub_GodRays.png", 0.5),
+    ("Sinky_Sub_GodRays.png", 0.5),
     ("Sinky_Sub_CloseRockKelo.png", 0.8),
 ]
 
@@ -154,15 +167,16 @@ CAPAS_FONDO = [
 #   - tamaño de cada cuadro: None = cuadros cuadrados (lado = alto de la imagen);
 #     (ancho, alto) = tamaño en píxeles; {"columnas": c, "filas": f} = cuadrícula (el tamaño
 #     del cuadro sale de dividir la imagen). Los cuadros se leen de izquierda a derecha y de
-#     arriba hacia abajo, y se numeran desde 0.
+#     arriba hacia abajo, y se numeran desde 0. Con "por_columnas": True se numeran de arriba
+#     hacia abajo, columna por columna.
 #   - cuarto valor (opcional): (primero, último) = usa solo ese rango de cuadros, ambos incluidos.
 #   - tamaño con que se dibuja: usa un múltiplo entero del cuadro (x2, x3...)
 #     para que el pixel art se vea nítido.
 SPRITES = {
     "pez": ("pez.png", (32, 16), (96, 48)),                # debe mirar hacia la derecha
     # Hoja de 10x10 con 94 cuadros: 0-4 nacimiento, 5-88 parte del medio, 89-93 explosión.
-    "burbuja": ("burbuja.png", {"columnas": 10, "filas": 10}, (32, 32), (5, 88)),
-    "burbuja_recolectada": ("burbuja.png", {"columnas": 10, "filas": 10}, (32, 32), (89, 93)),
+    "burbuja": ("burbuja.png", {"columnas": 10, "filas": 10}, (48, 48), (5, 88)),
+    "burbuja_recolectada": ("burbuja.png", {"columnas": 10, "filas": 10}, (48, 48), (89, 93)),
 }
 SUAVIZAR_IMAGENES = False  # False: pixel art (escalado nítido). True: ilustraciones (escalado suave)
 FPS_ANIMACION_PEZ = 8
@@ -174,14 +188,40 @@ MOSTRAR_ZONAS = False
 
 # Rango angular (ROM) de referencia por articulación, en grados respecto a
 # la posición 0.
-
-# MODIFICAR SEGUN EL ROM DE LA IMPLEMENTACIÓN PARA MEJOR EXPERIENCIA DE USUARIOOOO
 ROM_CONFIG = {
-    "Rodilla": {"flexion_max": 55, "extension_max": 50},
+    # Se usan valores ideales, gracias la cumplimiento del prototipo con estos
+    "Rodilla": {"flexion_max": 45, "extension_max": 90},
     # Para tobillo: "flexión" = dorsiflexión, "extensión" = plantarflexión.
-    # Revisar mejor, creo que están al revés
-    "Tobillo": {"flexion_max": 20, "extension_max": 30}, # dorsi flexion ~22°, plantiflexion ~35°
+    # En este caso, se usan valores marginales establecidos en las especificaciones
+    "Tobillo": {"flexion_max": 20, "extension_max": 30},  # dorsiflexión ~22°, plantiflexión ~35°
+    # Tobillo, ejercicio INV-EV: el movimiento "positivo" (flexion_max) es la inversión y el "negativo"
+    # (extension_max) la eversión. En este caso se utilizan los valores marginales
+    # establecidos en las especificaciones
+    "Tobillo INV-EV": {"flexion_max": 15, "extension_max": 10},
 }
+
+# Cada modo de ejercicio tiene su propia entrada en ROM_CONFIG, SIGNO_ANGULO y FLEXION_ARRIBA: "Rodilla",
+# "Tobillo" (plantiflexión-dorsiflexión, PLA-DOR) y "Tobillo INV-EV" (inversión-eversión).
+
+# Signo del ángulo que llega del microcontrolador REAL, por articulación (cada sensor puede
+# estar montado en sentido distinto). El juego trabaja con flexión = positivo y extensión =
+# negativo (el camino de burbujas, los conteos, las muestras guardadas y el informe usan esa
+# convención).
+#    1 = el sensor ya entrega positivo al flexionar: no se toca nada.
+#   -1 = el sensor entrega positivo al EXTENDER: se invierte cada lectura al recibirla.
+# No afecta a la simulación, que ya usa la convención del juego. Para comprobarlo, activa F3 en
+# el juego: durante un ciclo de flexión, "guía" y "real" deben tener el mismo signo.
+# Para INV-EV (Wire3) el protocolo define + inversión y - eversión; si al invertir la lectura real sale
+# negativa (verifícalo con F3), cambia ese valor a -1.
+SIGNO_ANGULO = {"Rodilla": 1, "Tobillo": -1, "Tobillo INV-EV": -1}
+
+# Sentido vertical de la escena por articulación (independiente del signo del sensor):
+#   False = la flexión baja (burbujas y pez) y la extensión sube.
+#   True  = la flexión sube y la extensión baja.
+# El pez y las burbujas siempre usan el mismo sentido, así que esto solo cambia de lado de la
+# pantalla donde queda cada ejercicio.
+# En INV-EV, "flexión" es la inversión: True = la inversión sube y la eversión baja.
+FLEXION_ARRIBA = {"Rodilla": False, "Tobillo": True, "Tobillo INV-EV": True}
 
 # Colores (tema acuático)
 COLOR_FONDO_ARRIBA = (28, 94, 134)
@@ -280,10 +320,17 @@ def cargar_recursos():
             if ancho % ancho_cuadro or alto % alto_cuadro:
                 print(f"[juego] Aviso: {archivo} mide {ancho}x{alto}, que no es múltiplo del "
                       f"cuadro {ancho_cuadro}x{alto_cuadro}; revisa SPRITES.")
+            por_columnas = isinstance(tamano_cuadro, dict) and tamano_cuadro.get("por_columnas", False)
+            if por_columnas:  # numeración de arriba hacia abajo, columna por columna
+                orden = [(c, f) for c in range(columnas) for f in range(filas)]
+            else:             # numeración de izquierda a derecha, fila por fila
+                orden = [(c, f) for f in range(filas) for c in range(columnas)]
             cuadros = [
                 hoja.subsurface((c * ancho_cuadro, f * alto_cuadro, ancho_cuadro, alto_cuadro))
-                for f in range(filas) for c in range(columnas)
+                for c, f in orden
             ]
+        print(f"[juego] {archivo}: imagen {ancho}x{alto}, cuadro {ancho_cuadro}x{alto_cuadro}, "
+              f"{len(cuadros)} cuadros")
         if rango is not None:
             cuadros = cuadros[rango[0]:rango[1] + 1]
             if not cuadros:
@@ -340,19 +387,29 @@ class Pez:
 
 class JuegoRehabilitacion:
     def __init__(self, sesion_id, usuario_id, articulacion, modo_resistencia,
-                 flexiones_objetivo, extensiones_objetivo, puerto):
+                 flexiones_objetivo, extensiones_objetivo, puerto, ejercicio=None):
         self.sesion_id = sesion_id
         self.usuario_id = usuario_id
         self.articulacion = articulacion
         self.modo_resistencia = modo_resistencia
         self.nivel_resistencia = mc.NIVELES_RESISTENCIA[modo_resistencia]  # código 0-3 para el microcontrolador
         self.codigo_articulacion = mc.CODIGOS_ARTICULACION[articulacion]   # indica qué sensores (Wire) leer
+        # Ejercicio: solo el tobillo tiene dos (PLA-DOR / INV-EV); None en la rodilla. Es la tercera señal de inicio.
+        self.ejercicio = db.normalizar_ejercicio(articulacion, ejercicio)
+        self.codigo_ejercicio = mc.CODIGOS_EJERCICIO_TOBILLO[self.ejercicio] if self.ejercicio else None
+        self.etiquetas = db.get_exercise_labels(articulacion, self.ejercicio)  # nombres de los dos movimientos
+        # Clave de la configuración (ROM, signo, sentido vertical): una por modo de ejercicio.
+        self.clave_modo = f"{articulacion} INV-EV" if self.ejercicio == "INV-EV" else articulacion
+        # En INV-EV, "flexión" (el movimiento positivo) es la inversión y "extensión" (el negativo) la eversión.
         self.flexiones_objetivo = flexiones_objetivo
         self.extensiones_objetivo = extensiones_objetivo
 
-        rom = ROM_CONFIG[articulacion]
+        rom = ROM_CONFIG[self.clave_modo]
         self.flexion_max = rom["flexion_max"]
         self.extension_max = rom["extension_max"]
+
+        self.signo_angulo = SIGNO_ANGULO.get(self.clave_modo, 1)
+        self.flexion_arriba = FLEXION_ARRIBA.get(self.clave_modo, False)
 
         self.modo_escala = self._determinar_modo_escala(flexiones_objetivo, extensiones_objetivo)
         self.ruta = self._generar_ruta(flexiones_objetivo, extensiones_objetivo)
@@ -380,6 +437,16 @@ class JuegoRehabilitacion:
         self.simulacion = not puerto  # sin puerto configurado se simula el microcontrolador
         if puerto:
             self.conexion = mc.MicrocontrollerConnection(port=puerto, on_data=self._on_dato_recibido)
+        elif self.ejercicio == "INV-EV":
+            # La simulación del tobillo en INV-EV oscila en Wire3 con el ROM de inversión-eversión.
+            rom_pla_dor = ROM_CONFIG["Tobillo"]
+            self.conexion = mc.SimulatedConnection(
+                on_data=self._on_dato_recibido,
+                flexion_max=rom_pla_dor["flexion_max"],
+                extension_max=rom_pla_dor["extension_max"],
+                inversion_max=self.flexion_max,
+                eversion_max=self.extension_max,
+            )
         else:
             self.conexion = mc.SimulatedConnection(
                 on_data=self._on_dato_recibido,
@@ -390,6 +457,7 @@ class JuegoRehabilitacion:
         self.pantalla = None   # lienzo lógico (ANCHO x ALTO) donde se dibuja la escena
         self.ventana = None    # pantalla real del monitor
         self.pantalla_completa = True
+        self.depuracion = False  # F3: muestra el ciclo, el ángulo guía y el ángulo real
         self.escala = 1.0      # tamaño real / tamaño lógico
         self.offset = (0, 0)   # esquina del lienzo escalado dentro de la ventana
         self.tam_lienzo = (ANCHO, ALTO)
@@ -403,6 +471,7 @@ class JuegoRehabilitacion:
         self.tiempo_fin_estado = None
         self.mensaje_informe = ""  # resultado de la generación de los archivos, se muestra al final
         self.mensaje_remoto = ""   # resultado del envío a Adafruit IO, se muestra al final
+        self._avisado_sin_wire3 = False  # INV-EV: aviso (una sola vez) si llegan lecturas sin Wire3
 
     # -- Configuración de la ruta y escala de pantalla --------------------------
 
@@ -440,10 +509,12 @@ class JuegoRehabilitacion:
 
         angulo_recortado = max(minimo, min(maximo, angulo))
         proporcion = (angulo_recortado - minimo) / (maximo - minimo)
-        # Extensión hacia arriba y flexión hacia abajo: el mínimo del rango
-        # (proporción 0, extensión máxima) queda arriba y el máximo (proporción 1,
-        # flexión máxima) abajo. Con un solo movimiento, la referencia queda en un
-        # extremo: solo flexión parte arriba y baja; solo extensión parte abajo y sube.
+        # Sentido vertical según la articulación (ver FLEXION_ARRIBA):
+        #  - flexion_arriba=False: flexión máxima abajo, extensión máxima arriba.
+        #  - flexion_arriba=True:  flexión máxima arriba, extensión máxima abajo.
+        # Con un solo movimiento, la referencia queda en un extremo y el pez parte de ahí.
+        if self.flexion_arriba:
+            proporcion = 1 - proporcion
         return MARGEN_VERTICAL + alto_util * proporcion
 
     # -- Generación de la línea de tiempo (burbujas + ciclos) ---------------------
@@ -512,9 +583,20 @@ class JuegoRehabilitacion:
         if lectura is None:
             return
         # angulo: el del ejercicio guiado (rodilla, o plantiflexión-dorsiflexión del tobillo): mueve al pez.
-        # angulo_inv_ev: solo el tobillo (Wire3). Es una medición de seguimiento: se guarda, pero no se usa
-        # para jugar, no tiene camino objetivo y no entra en el nivel de logro.
+        # angulo_inv_ev: solo el tobillo (Wire3). En PLA-DOR es una medición de seguimiento: se guarda, pero
+        # no se usa para jugar, no tiene camino objetivo y no entra en el nivel de logro. En INV-EV es
+        # el ángulo del ejercicio guiado: mueve al pez, y no hay serie de seguimiento aparte.
         angulo, angulo_inv_ev = lectura
+        if self.ejercicio == "INV-EV":
+            if angulo_inv_ev is None:  # lectura sin Wire3: no sirve para este ejercicio
+                if not self._avisado_sin_wire3:
+                    self._avisado_sin_wire3 = True
+                    print("[juego] Aviso: ejercicio INV-EV, pero las lecturas no traen delta_angulo_2 (Wire3); "
+                          "se ignoran hasta que lleguen.")
+                return
+            angulo, angulo_inv_ev = angulo_inv_ev, None
+        if not self.simulacion:
+            angulo = angulo * self.signo_angulo
         with self._lock:
             self.angulo_actual = angulo
             # Cada lectura recibida es una muestra para la gráfica y el informe
@@ -822,7 +904,8 @@ class JuegoRehabilitacion:
         if info.current_w > 0 and info.current_h > 0:
             ANCHO = round(ALTO * info.current_w / info.current_h)
         self._configurar_ventana(True)
-        pygame.display.set_caption(f"Rehabilitación - {self.articulacion}")
+        pygame.display.set_caption(
+            f"Rehabilitación - {self.articulacion}" + (f" ({self.ejercicio})" if self.ejercicio else ""))
         reloj = pygame.time.Clock()
         self.recursos = cargar_recursos()
 
@@ -845,6 +928,8 @@ class JuegoRehabilitacion:
                             corriendo = False  # cancela la sesión (lo maneja el finally)
                         elif evento.key == pygame.K_F11:
                             self._configurar_ventana(not self.pantalla_completa)
+                        elif evento.key == pygame.K_F3:
+                            self.depuracion = not self.depuracion
 
                 if self.estado == "conteo":
                     self._actualizar_conteo()
@@ -880,7 +965,8 @@ class JuegoRehabilitacion:
         self._mostrar_mensaje("Conectando con el microcontrolador...")
         try:
             self.conexion.connect()
-            self.conexion.send_start_signal(self.nivel_resistencia, self.codigo_articulacion)
+            # Con el tobillo, la tercera señal indica el ejercicio (PLA-DOR / INV-EV); con la rodilla es None.
+            self.conexion.send_start_signal(self.nivel_resistencia, self.codigo_articulacion, self.codigo_ejercicio)
             self.conexion.start_listening()
         except Exception as e:
             print(f"[juego] No se pudo iniciar la comunicación: {e}")
@@ -1034,13 +1120,23 @@ class JuegoRehabilitacion:
         pct_flex = self._calcular_porcentaje("flexion")
         pct_ext = self._calcular_porcentaje("extension")
         textos = [
-            f"Flexiones: {self.flexiones_completadas}/{self.flexiones_objetivo}"
+            f"{self.etiquetas['pos_pl']}: {self.flexiones_completadas}/{self.flexiones_objetivo}"
             + (f"  ({pct_flex:.0f}%)" if pct_flex is not None else ""),
-            f"Extensiones: {self.extensiones_completadas}/{self.extensiones_objetivo}"
+            f"{self.etiquetas['neg_pl']}: {self.extensiones_completadas}/{self.extensiones_objetivo}"
             + (f"  ({pct_ext:.0f}%)" if pct_ext is not None else ""),
         ]
         for i, texto in enumerate(textos):
             self._texto("normal", texto, 20, 15 + i * 26, centrado=False)
+
+        if self.depuracion:
+            elapsed = self._tiempo_transcurrido()
+            ciclo = self._ciclo_activo_en(elapsed)
+            tipo = (self.etiquetas["pos"] if ciclo["tipo"] == "flexion" else self.etiquetas["neg"]).lower() if ciclo else "-"
+            self._texto(
+                "normal",
+                f"[F3] Ciclo: {tipo} | guía: {self._angulo_objetivo_en(elapsed):+.1f}° "
+                f"| real: {self._leer_angulo_actual():+.1f}°",
+                20, 15 + 2 * 26, centrado=False, color=(255, 214, 102))
 
         if self.simulacion:
             self._texto("normal", "MODO SIMULACIÓN (sin microcontrolador)", 20, ALTO - 34,
@@ -1085,9 +1181,9 @@ class JuegoRehabilitacion:
 
         lineas = ["¡Sesión completada!"]
         if pct_flex is not None:
-            lineas.append(f"Flexión: {pct_flex:.0f}%")
+            lineas.append(f"{self.etiquetas['pos']}: {pct_flex:.0f}%")
         if pct_ext is not None:
-            lineas.append(f"Extensión: {pct_ext:.0f}%")
+            lineas.append(f"{self.etiquetas['neg']}: {pct_ext:.0f}%")
 
         for i, linea in enumerate(lineas):
             self._texto("grande", linea, ANCHO // 2, ALTO // 2 - 30 + i * 45, grosor=3)
@@ -1107,6 +1203,9 @@ def main():
     parser.add_argument("--sesion-id", type=int, required=True)
     parser.add_argument("--usuario-id", type=int, required=True)
     parser.add_argument("--articulacion", required=True, choices=["Rodilla", "Tobillo"])
+    parser.add_argument("--ejercicio", choices=list(db.EJERCICIOS_TOBILLO), default=None,
+                        help="Solo con el tobillo: PLA-DOR (plantiflexión-dorsiflexión, por defecto) o INV-EV "
+                             "(inversión-eversión). Se ignora con la rodilla.")
     parser.add_argument("--modo-resistencia", required=True, choices=list(mc.NIVELES_RESISTENCIA))
     parser.add_argument("--flexiones-objetivo", type=int, required=True)
     parser.add_argument("--extensiones-objetivo", type=int, required=True)
@@ -1122,6 +1221,7 @@ def main():
         flexiones_objetivo=args.flexiones_objetivo,
         extensiones_objetivo=args.extensiones_objetivo,
         puerto=args.puerto,
+        ejercicio=args.ejercicio,
     )
     juego.ejecutar()
 
