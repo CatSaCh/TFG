@@ -18,6 +18,15 @@ lanza el juego (juego.py). Es el juego quien se comunica con el
 microcontrolador: envía la señal de inicio con el nivel de resistencia,
 recibe el ángulo en tiempo real y envía la señal de fin al terminar.
 
+Diseño visual:
+- Ventana en tamaño completo de pantalla, pero SIN ocultar la barra de
+  título (se puede minimizar, restaurar y cerrar normalmente).
+- Paleta clínica: fondo gris-azulado claro, tarjetas blancas, acento
+  verde-azulado en botones.
+- Tipografía tipo "Optima"; si no está instalada en el sistema, se usa
+  automáticamente la mejor alternativa disponible (Gill Sans, Century
+  Gothic, Segoe UI, etc.).
+- Formularios centrados en tarjetas, con letra más grande.
 """
 
 import os
@@ -242,6 +251,44 @@ class RehabApp(tk.Tk):
 
 
 # ---------------------------------------------------------------------------
+# Campo de contraseña con botón para mostrar/ocultar lo escrito (icono de ojo)
+# ---------------------------------------------------------------------------
+
+def crear_campo_contrasena(parent, controller, width, pady):
+    """
+    Crea un campo de contraseña dentro de 'parent' con un icono de ojo en su extremo derecho: al hacer clic
+    se muestra el texto escrito (ojo abierto) y al hacer clic otra vez se vuelve a ocultar (ojo tachado).
+    El icono se dibuja con un Canvas para que se vea igual en todos los sistemas. Devuelve el ttk.Entry.
+    """
+    contenedor = ttk.Frame(parent, style="Card.TFrame")
+    contenedor.pack(pady=pady)
+
+    entry = ttk.Entry(contenedor, width=width, show="•", style="App.TEntry", font=controller.font(13))
+    entry.pack(ipady=4)
+
+    ojo = tk.Canvas(contenedor, width=26, height=18, bg="white", highlightthickness=0, cursor="hand2")
+    ojo.place(in_=entry, relx=1.0, x=-10, rely=0.5, anchor="e")
+    visible = {"valor": False}
+
+    def dibujar():
+        ojo.delete("all")
+        ojo.create_oval(2, 4, 24, 14, outline=SUBTEXT_COLOR, width=2)                # contorno del ojo
+        ojo.create_oval(9, 5, 17, 13, fill=SUBTEXT_COLOR, outline=SUBTEXT_COLOR)    # pupila
+        if not visible["valor"]:
+            ojo.create_line(3, 16, 23, 2, fill="white", width=5)                     # tachado (contraseña oculta)
+            ojo.create_line(3, 16, 23, 2, fill=SUBTEXT_COLOR, width=2)
+
+    def alternar(_evento=None):
+        visible["valor"] = not visible["valor"]
+        entry.config(show="" if visible["valor"] else "•")
+        dibujar()
+
+    ojo.bind("<Button-1>", alternar)
+    dibujar()
+    return entry
+
+
+# ---------------------------------------------------------------------------
 # Pantalla: Login
 # ---------------------------------------------------------------------------
 
@@ -260,8 +307,7 @@ class LoginScreen(ttk.Frame):
         self.username_entry.pack(pady=(4, 18), ipady=4)
 
         ttk.Label(card, text="Contraseña", style="Card.TLabel").pack(anchor="w")
-        self.password_entry = ttk.Entry(card, width=32, show="•", style="App.TEntry", font=controller.font(13))
-        self.password_entry.pack(pady=(4, 30), ipady=4)
+        self.password_entry = crear_campo_contrasena(card, controller, width=32, pady=(4, 30))
 
         ttk.Button(card, text="Ingresar", style="Accent.TButton", command=self._login).pack(fill="x")
 
@@ -313,13 +359,15 @@ class RegisterScreen(ttk.Frame):
             entry.pack(pady=(4, 14), ipady=4)
             self.entries[campo] = entry
 
-        campos = ["Correo", "Usuario", "Contraseña", "Confirmar contraseña"]
+        campos = ["Usuario", "Contraseña", "Confirmar contraseña"]
 
         for campo in campos:
             ttk.Label(card, text=campo, style="Card.TLabel").pack(anchor="w")
-            show = "•" if "ontraseña" in campo else ""
-            entry = ttk.Entry(card, width=34, show=show, style="App.TEntry", font=controller.font(13))
-            entry.pack(pady=(4, 14), ipady=4)
+            if "ontraseña" in campo:
+                entry = crear_campo_contrasena(card, controller, width=34, pady=(4, 14))
+            else:
+                entry = ttk.Entry(card, width=34, style="App.TEntry", font=controller.font(13))
+                entry.pack(pady=(4, 14), ipady=4)
             self.entries[campo] = entry
 
         ttk.Label(card, text="Tipo de usuario", style="Card.TLabel").pack(anchor="w")
@@ -340,7 +388,6 @@ class RegisterScreen(ttk.Frame):
     def _register(self):
         nombre = self.entries["Nombre(s)"].get().strip()
         apellidos = self.entries["Apellidos"].get().strip()
-        correo = self.entries["Correo"].get().strip()
         username = self.entries["Usuario"].get().strip()
         password = self.entries["Contraseña"].get()
         password_confirm = self.entries["Confirmar contraseña"].get()
@@ -354,7 +401,7 @@ class RegisterScreen(ttk.Frame):
             messagebox.showerror("Error", "Las contraseñas no coinciden.")
             return
 
-        ok, result = db.add_user(username, password, tipo_usuario, nombre, apellidos, correo)
+        ok, result = db.add_user(username, password, tipo_usuario, nombre, apellidos)
         if not ok:
             messagebox.showerror("Error al registrar", result)
             return
