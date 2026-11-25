@@ -76,6 +76,19 @@ def _agregar_columna_si_falta(cursor, tabla, columna, definicion):
         cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
 
 
+def _eliminar_columna_si_existe(cursor, tabla, columna):
+    """
+    Elimina una columna que ya no se usa (requiere SQLite 3.35 o superior). Si la versión de SQLite
+    instalada no lo permite, la columna se deja: es opcional (acepta NULL) y la aplicación no la usa.
+    """
+    columnas = [fila[1] for fila in cursor.execute(f"PRAGMA table_info({tabla})").fetchall()]
+    if columna in columnas:
+        try:
+            cursor.execute(f"ALTER TABLE {tabla} DROP COLUMN {columna}")
+        except sqlite3.OperationalError:
+            pass
+
+
 def _migrar_esquema(cursor):
     """Actualiza bases de datos creadas con versiones anteriores del esquema, sin borrar datos."""
     _agregar_columna_si_falta(cursor, "usuarios", "nombre", "TEXT NOT NULL DEFAULT ''")
@@ -91,6 +104,7 @@ def _migrar_esquema(cursor):
     _agregar_columna_si_falta(cursor, "muestras_sesion", "tipo_movimiento", "TEXT")
     _agregar_columna_si_falta(cursor, "muestras_sesion", "angulo_inv_ev", "REAL")
     _agregar_columna_si_falta(cursor, "sesiones_rehabilitacion", "ejercicio", "TEXT")
+    _eliminar_columna_si_existe(cursor, "usuarios", "correo")  # el correo ya no se registra
 
 
 def init_db():
@@ -107,7 +121,6 @@ def init_db():
             nombre_completo TEXT NOT NULL,   -- "Nombre Apellidos", para saludos en la interfaz
             nombre TEXT NOT NULL DEFAULT '',
             apellidos TEXT NOT NULL DEFAULT '',
-            correo TEXT,
             fecha_registro TEXT NOT NULL
         )
     """)
@@ -258,7 +271,7 @@ def get_exercise_labels(articulacion, ejercicio=None):
 # Usuarios
 # ---------------------------------------------------------------------------
 
-def add_user(username, password, tipo_usuario, nombre, apellidos, correo=""):
+def add_user(username, password, tipo_usuario, nombre, apellidos):
     """
     Registra un nuevo usuario.
     tipo_usuario debe ser 'final' o 'medico'.
@@ -277,8 +290,8 @@ def add_user(username, password, tipo_usuario, nombre, apellidos, correo=""):
     try:
         cursor.execute("""
             INSERT INTO usuarios
-                (username, password_hash, tipo_usuario, nombre_completo, nombre, apellidos, correo, fecha_registro)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (username, password_hash, tipo_usuario, nombre_completo, nombre, apellidos, fecha_registro)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
             username,
             _hash_password(password),
@@ -286,7 +299,6 @@ def add_user(username, password, tipo_usuario, nombre, apellidos, correo=""):
             f"{nombre} {apellidos}".strip(),
             nombre,
             apellidos,
-            correo,
             datetime.now().isoformat(timespec="seconds")
         ))
         conn.commit()
